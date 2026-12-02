@@ -6,24 +6,21 @@
 
 .. after_badges_rst_tag
 
-=====================================================================
-libEnsemble: A complete toolkit for dynamic ensembles of calculations
-=====================================================================
+================================================================================
+libEnsemble: Algorithmic ensembles of simulations for leadership-class computers
+================================================================================
 
-libEnsemble empowers model-driven ensembles to solve design, decision,
-and inference problems on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
+libEnsemble drives simulations with optimization, calibration, and UQ algorithms
+on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
 
-• **Dynamic ensembles**: Generate parallel tasks on-the-fly based on previous computations.
-• **Extreme portability and scaling**: Run on or across laptops, clusters, and leadership-class machines.
-• **Heterogeneous computing**: Dynamically and portably assign CPUs, GPUs, or multiple nodes.
-• **Application monitoring**: Ensemble members can run, monitor, and cancel apps.
-• **Data-flow between tasks**: Running ensemble members can send and receive data.
-• **Low start-up cost**: No additional background services or processes required.
+• **Dynamically-sized simulations**: Generators can give each simulation its own MPI ranks and GPUs, even fractions of a GPU.
+• **Automatic MPI and GPU launching**: libEnsemble builds compatible MPI runlines and GPU environment handling.
+• **Portable**: The same script runs on laptops, clusters, Frontier, and Aurora.
+• **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
+• **Early stopping**: Cancel running simulations and immediately reuse their nodes and GPUs.
+• **Nothing to deploy**: No databases, brokers, or servers. Runs inside a batch job or on a laptop.
 
 `Quickstart`_
-
-**New:** libEnsemble nows supports the `gest-api`_ generator standard, and can run with
-Optimas and Xopt generators.
 
 .. before_script_creator_tag
 
@@ -39,76 +36,132 @@ Install libEnsemble and its dependencies from PyPI_ using pip::
 
     pip install libensemble
 
-Other install methods are described in the docs_.
+Other install methods (conda-forge, Spack) are described in the docs_.
 
 Basic Usage
 ===========
 
-Create an ``Ensemble``, then customize it with general settings, simulation and generator parameters,
-and an exit condition.
+Define a problem with ``VOCS``, then pick a generator and simulator:
 
 .. code-block:: python
 
-    import numpy as np
     from gest_api.vocs import VOCS
 
     from libensemble import Ensemble
     from libensemble.gen_classes.sampling import UniformSample
-    from libensemble.specs import LibeSpecs, SimSpecs, GenSpecs
+    from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
 
 
-    def six_hump_camel_func(calc_in: dict):
-        """
-        Definition of the six-hump camel test function.
-        """
-        x0 = calc_in["x0"]
-        x1 = calc_in["x1"]
-        term1 = (4 - 2.1 * x0**2 + (x0**4) / 3) * x0**2
-        term2 = x0 * x1
-        term3 = (-4 + 4 * x1**2) * x1**2
-
-        return {"f": term1 + term2 + term3}
+    def six_hump_camel(calc_in: dict):
+        x0, x1 = calc_in["x0"], calc_in["x1"]
+        f = (4 - 2.1 * x0**2 + x0**4 / 3) * x0**2 + x0 * x1 + (-4 + 4 * x1**2) * x1**2
+        return {"f": f}
 
 
     if __name__ == "__main__":
-
-        # Define problem using VOCS
         vocs = VOCS(
             variables={"x0": [-3, 3], "x1": [-2, 2]},
             objectives={"f": "EXPLORE"},
         )
 
-        # General settings
-        libE_specs = LibeSpecs(nworkers=4)
-
-        # Specify the simulator function
-        sim_specs = SimSpecs(
-            simulator=six_hump_camel_func,
-            vocs=vocs,
-        )
-
-        # Initialize generator
-        generator = UniformSample(vocs)
-
-        # Specify the generator and other parameters
-        gen_specs = GenSpecs(
-            generator=generator,
-            vocs=vocs,
-            batch_size=50,
-        )
-
-        # Create ensemble
         ensemble = Ensemble(
-            libE_specs=libE_specs,
-            sim_specs=sim_specs,
-            gen_specs=gen_specs,
+            libE_specs=LibeSpecs(nworkers=4),
+            sim_specs=SimSpecs(simulator=six_hump_camel, vocs=vocs),
+            gen_specs=GenSpecs(generator=UniformSample(vocs), vocs=vocs, batch_size=50),
+        )
+        ensemble.run(sim_max=100)
+        ensemble.save_output(__file__)
+
+Swap in an Xopt, Optimas, or APOSMM generator to turn this into an optimization.
+
+Simulations with Different Sizes on GPUs
+========================================
+
+The generator picks a resolution for each simulation and requests GPUs to match.
+Coarse and fine runs share the allocation at the same time.
+
+.. code-block:: python
+
+    import numpy as np
+    from gest_api import Generator
+    from gest_api.vocs import VOCS
+
+    from libensemble import Ensemble
+    from libensemble.executors import MPIExecutor
+    from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
+
+    GPUS_FOR = {64: 0.5, 128: 1, 256: 4}  # resolution -> GPUs requested
+
+
+    class MultiFidelitySampler(Generator):
+        """Picks inputs *and* the resources to evaluate them with."""
+
+        def __init__(self, vocs):
+            self.vocs = vocs
+            self.rng = np.random.default_rng(1)
+            super().__init__(vocs)
+
+        def _validate_vocs(self, vocs):
+            pass
+
+        def suggest(self, num_points):
+            points = []
+            for _ in range(num_points):
+                res = int(self.rng.choice(list(GPUS_FOR)))
+                points.append(
+                    {
+                        "x0": self.rng.uniform(-3, 3),
+                        "x1": self.rng.uniform(-2, 2),
+                        "resolution": res,
+                        "num_gpus": GPUS_FOR[res],  # libEnsemble honors this per point
+                    }
+                )
+            return points
+
+        def ingest(self, results):
+            pass  # an optimizer would update its model here
+
+
+    def run_sim(input_dict, libE_info):
+        # Ranks, nodes, and GPU assignment come from the generator's request
+        task = libE_info["executor"].submit(
+            app_name="my_sim",
+            app_args=f"{input_dict['x0']} {input_dict['x1']} {input_dict['resolution']}",
+            stdout="out.txt",
+        )
+        task.wait()
+        return {"f": float(open("out.txt").readline())}
+
+
+    if __name__ == "__main__":
+        exctr = MPIExecutor()
+        exctr.register_app(full_path="/path/to/my_sim.x", app_name="my_sim")
+
+        vocs = VOCS(
+            variables={"x0": [-3, 3], "x1": [-2, 2], "resolution": [64, 256]},
+            objectives={"f": "MINIMIZE"},
         )
 
-        # Run ensemble
-        ensemble.run(sim_max=100)
+        ensemble = Ensemble(
+            executor=exctr,
+            libE_specs=LibeSpecs(
+                nworkers=8,
+                gpu_sharing_factor=2,  # allow two simulations per GPU
+                sim_dirs_make=True,  # each simulation runs in its own directory
+            ),
+            sim_specs=SimSpecs(simulator=run_sim, vocs=vocs),
+            gen_specs=GenSpecs(
+                generator=MultiFidelitySampler(vocs),
+                vocs=vocs,
+                outputs=[("x0", float), ("x1", float), ("resolution", int), ("num_gpus", float)],
+                batch_size=8,
+            ),
+        )
+        ensemble.run(sim_max=64)
 
-        ensemble.save_output(__file__)
-        print("Some output data:\n", ensemble.H[["x0", "x1", "f"]][:10])
+On a four-GPU node, a coarse run might launch with ``-np 1`` and
+``CUDA_VISIBLE_DEVICES=1``, while a fine run gets ``-np 4`` and ``0,1,2,3``.
+The same script scales across nodes in Slurm, PBS, LSF, or Flux allocations.
 
 .. before_colab_tag
 
@@ -133,6 +186,22 @@ Try some other examples live in Colab.
 .. after_colab_tag
 
 There are many more examples in the `regression tests`_ and `Community Examples repository`_.
+
+When to Use libEnsemble
+=======================
+
+libEnsemble fits best when:
+
+- Simulations are **MPI or GPU applications** with varying resource needs.
+- An **algorithm** chooses the next simulations from earlier results.
+- Work runs **inside a batch allocation**, without extra services.
+
+Parsl, Dask, and Ray excel at large numbers of Python tasks. libEnsemble focuses on
+the loop around MPI simulations: choosing inputs, sizing resources, launching, and
+stopping runs, with all results recorded in one restartable history array.
+
+Used for accelerator design (OPAL_, WarpX_), Bayesian calibration (Surmise_), and
+multi-minima optimization (APOSMM_).
 
 Resources
 =========
@@ -187,6 +256,7 @@ Resources
    :target: https://doi.org/10.21105/joss.06031
    :alt: JOSS Status
 
+.. _APOSMM: https://link.springer.com/article/10.1007/s12532-017-0131-4
 .. _Community Examples repository: https://github.com/Libensemble/libe-community-examples
 .. _conda-forge: https://conda-forge.org/
 .. _Contributions: https://github.com/Libensemble/libensemble/blob/main/CONTRIBUTING.rst
@@ -194,12 +264,13 @@ Resources
 .. _gest-api: https://gest-api.readthedocs.io/en/latest/
 .. _GitHub: https://github.com/Libensemble/libensemble
 .. _libEnsemble Slack page: https://libensemble.slack.com
-.. _MPICH: http://www.mpich.org/
-.. _mpmath: http://mpmath.org/
+.. _OPAL: http://amas.web.psi.ch/docs/opal/opal_user_guide-1.6.0.pdf
 .. _PyPI: https://pypi.org
 .. _Quickstart: https://libensemble.readthedocs.io/en/main/introduction.html
 .. _ReadtheDocs: https://libensemble.readthedocs.io/en/latest/
 .. _regression tests: https://github.com/Libensemble/libensemble/tree/main/libensemble/tests/regression_tests
+.. _Surmise: https://surmise.readthedocs.io/en/latest/index.html
+.. _WarpX: https://warpx.readthedocs.io/en/latest/
 
 .. |Inline Example| image:: https://colab.research.google.com/assets/colab-badge.svg
   :target:  https://colab.research.google.com/github/Libensemble/libensemble/blob/develop/examples/readme_notebook.ipynb
