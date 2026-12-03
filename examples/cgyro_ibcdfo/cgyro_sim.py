@@ -74,11 +74,18 @@ def append_cache(path, entry):
 
 
 def find_cached(cache, key):
+    """Most recent cache entry for this key, or None.
+
+    The cache is append-only, so if a point was ever recomputed the key appears
+    more than once. The LAST match wins; returning the first would serve the
+    older value.
+    """
+    found = None
     for entry in cache:
         v = entry["var_vals"]
         if np.shape(v) == np.shape(key) and np.allclose(v, key, rtol=1e-8, atol=1e-8):
-            return entry
-    return None
+            found = entry
+    return found
 
 
 def classify_exit(msg):
