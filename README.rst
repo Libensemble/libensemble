@@ -14,8 +14,8 @@ libEnsemble drives simulations with optimization, calibration, and UQ algorithms
 on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
 
 • **Dynamically-sized simulations**: Generators can give each simulation its own MPI ranks and GPUs, even fractions of a GPU.
-• **Automatic MPI and GPU launching**: libEnsemble builds compatible MPI runlines and GPU environment handling.
-• **Portable**: The same script runs on laptops, clusters, Frontier, and Aurora.
+• **Automatic MPI and GPU launching**: libEnsemble builds compatible MPI runlines and GPU environments.
+• **Portable**: The same script runs on laptops, clusters, Frontier (AMD), Aurora (Intel), and Perlmutter (Nvidia).
 • **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
 • **Early stopping**: Cancel running simulations and immediately reuse their nodes and GPUs.
 • **Nothing to deploy**: No databases, brokers, or servers. Runs inside a batch job or on a laptop.
@@ -41,7 +41,7 @@ Other install methods (conda-forge, Spack) are described in the docs_.
 Basic Usage
 ===========
 
-Define a problem with ``VOCS``, then pick a generator and simulator:
+Pick or supply a generator and simulator, and define your problem with VOCS:
 
 .. code-block:: python
 
@@ -72,7 +72,7 @@ Define a problem with ``VOCS``, then pick a generator and simulator:
         ensemble.run(sim_max=100)
         ensemble.save_output(__file__)
 
-Swap in an Xopt, Optimas, or APOSMM generator to turn this into an optimization.
+Swap in APOSMM, or an Xopt or Optimas generator to turn this into an optimization.
 
 Simulations with Different Sizes on GPUs
 ========================================
@@ -127,6 +127,8 @@ Coarse and fine runs share the allocation at the same time.
         task = libE_info["executor"].submit(
             app_name="my_sim",
             app_args=f"{input_dict['x0']} {input_dict['x1']} {input_dict['resolution']}",
+            auto_assign_gpus=True,
+            match_procs_to_gpus=True,
             stdout="out.txt",
         )
         task.wait()
@@ -186,22 +188,6 @@ Try some other examples live in Colab.
 .. after_colab_tag
 
 There are many more examples in the `regression tests`_ and `Community Examples repository`_.
-
-When to Use libEnsemble
-=======================
-
-libEnsemble fits best when:
-
-- Simulations are **MPI or GPU applications** with varying resource needs.
-- An **algorithm** chooses the next simulations from earlier results.
-- Work runs **inside a batch allocation**, without extra services.
-
-Parsl, Dask, and Ray excel at large numbers of Python tasks. libEnsemble focuses on
-the loop around MPI simulations: choosing inputs, sizing resources, launching, and
-stopping runs, with all results recorded in one restartable history array.
-
-Used for accelerator design (OPAL_, WarpX_), Bayesian calibration (Surmise_), and
-multi-minima optimization (APOSMM_).
 
 Resources
 =========
