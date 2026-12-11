@@ -250,7 +250,7 @@ Resources
 .. _gest-api: https://gest-api.readthedocs.io/en/latest/
 .. _GitHub: https://github.com/Libensemble/libensemble
 .. _libEnsemble Slack page: https://libensemble.slack.com
-.. _OPAL: http://amas.web.psi.ch/docs/opal/opal_user_guide-1.6.0.pdf
+.. _OPAL: https://opalx-project.github.io/
 .. _PyPI: https://pypi.org
 .. _Quickstart: https://libensemble.readthedocs.io/en/main/introduction.html
 .. _ReadtheDocs: https://libensemble.readthedocs.io/en/latest/

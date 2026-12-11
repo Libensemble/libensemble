@@ -54,7 +54,7 @@ See the `user guide`_ for more information.
 .. _ECNoise: https://www.mcs.anl.gov/~wild/cnoise/
 .. _IPAC manuscript: https://doi.org/10.18429/JACoW-ICAP2018-SAPAF03
 .. _NLopt: https://nlopt.readthedocs.io/en/latest/
-.. _OPAL: http://amas.web.psi.ch/docs/opal/opal_user_guide-1.6.0.pdf
+.. _OPAL: https://opalx-project.github.io/
 .. _PETSc/TAO: https://www.mcs.anl.gov/petsc/
 .. _scipy.optimize: https://docs.scipy.org/doc/scipy/reference/optimize.html
 .. _Surmise: https://surmise.readthedocs.io/en/latest/index.html
