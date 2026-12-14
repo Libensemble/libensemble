@@ -26,7 +26,7 @@
 .. _NLopt documentation: https://nlopt.readthedocs.io/en/latest/NLopt_Installation/
 .. _nlopt: https://nlopt.readthedocs.io/en/latest/
 .. _NumPy: https://numpy.org/
-.. _OPAL: http://amas.web.psi.ch/docs/opal/opal_user_guide-1.6.0.pdf
+.. _OPAL: https://opalx-project.github.io/
 .. _petsc4py: https://bitbucket.org/petsc/petsc4py
 .. _PETSc/TAO: https://www.mcs.anl.gov/petsc/
 .. _poster: https://figshare.com/articles/libEnsemble_A_Python_Library_for_Dynamic_Ensemble-Based_Computations/12559520
