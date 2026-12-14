@@ -13,7 +13,7 @@ libEnsemble: Ensembles of simulations for leadership-class computers
 libEnsemble drives simulations to solve design, decision, and inference problems
 on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
 
-• **Dynamically Coordinated**: Easily plug in optimization, calibration, and UQ algorithms as *generators*.
+• **Dynamically Coordinated**: Plug in optimization, calibration, and UQ algorithms as *generators*.
 • **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
 • **Dynamically-sized simulations**: Generators can give each simulation its own MPI ranks and GPUs, even fractions of a GPU.
 • **Automatic MPI and GPU launching**: libEnsemble builds compatible MPI runlines and GPU environments.
