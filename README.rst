@@ -10,8 +10,8 @@
 libEnsemble: Ensembles of simulations for leadership-class computers
 ====================================================================
 
-libEnsemble drives simulations on the world's leading supercomputers such as Frontier,
-Aurora, and Perlmutter to solve design, decision, and inference problems.
+libEnsemble drives simulations to solve design, decision, and inference problems
+on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
 
 • **Dynamically Coordinated**: Easily plug in optimization, calibration, and UQ algorithms as *generators*.
 • **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
