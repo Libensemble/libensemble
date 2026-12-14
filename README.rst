@@ -6,17 +6,18 @@
 
 .. after_badges_rst_tag
 
-================================================================================
-libEnsemble: Algorithmic ensembles of simulations for leadership-class computers
-================================================================================
+====================================================================
+libEnsemble: Ensembles of simulations for leadership-class computers
+====================================================================
 
-libEnsemble drives simulations with optimization, calibration, and UQ algorithms
-on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
+libEnsemble drives simulations on the world's leading supercomputers such as Frontier,
+Aurora, and Perlmutter to solve design, decision, and inference problems.
 
+• **Dynamically Coordinated**: Easily plug in optimization, calibration, and UQ algorithms as *generators*.
+• **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
 • **Dynamically-sized simulations**: Generators can give each simulation its own MPI ranks and GPUs, even fractions of a GPU.
 • **Automatic MPI and GPU launching**: libEnsemble builds compatible MPI runlines and GPU environments.
 • **Portable**: The same script runs on laptops, clusters, Frontier (AMD), Aurora (Intel), and Perlmutter (Nvidia).
-• **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
 • **Early stopping**: Cancel running simulations and immediately reuse their nodes and GPUs.
 • **Nothing to deploy**: No databases, brokers, or servers. Runs inside a batch job or on a laptop.
 
