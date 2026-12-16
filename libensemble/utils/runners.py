@@ -109,7 +109,12 @@ class StandardGenRunner(Runner):
         """Interact with suggest/ingest generator that *does not* contain a background thread"""
         while tag not in [PERSIS_STOP, STOP_TAG]:
             batch_size = self.specs.get("batch_size") or len(H_in)
-            H_out, _ = self._get_points_updates(batch_size)
+            H_out, updates = self._get_points_updates(batch_size)
+            if updates:
+                for u in updates:
+                    self.ps.send(u, keep_state=True)
+            if (H_out is None or len(H_out) == 0) and getattr(self.gen, "_stopped", False):
+                return None
             tag, Work, H_in = self.ps.send_recv(H_out)
             if H_in is not None:
                 self._convert_ingest(H_in)
@@ -200,31 +205,73 @@ class StandardGenRunner(Runner):
 
 
 class LibensembleGenRunner(StandardGenRunner):
-    def _get_initial_suggest(self, libE_info) -> npt.NDArray:
-        """Get initial batch from a LibensembleGenerator.
+    def _align_output_fields(self, arr: npt.NDArray) -> npt.NDArray:
+        """Align structured array fields with declared gen_specs['out'] using variables_mapping."""
+        if arr is None or len(arr) == 0:
+            return arr
+        mapping = getattr(self.gen, "variables_mapping", {})
+        if not mapping:
+            return arr
+        output_names = {field[0] for field in self.specs.get("out", [])}
+        if not output_names:
+            return arr
 
-        LibensembleGenerator.suggest_numpy emits VOCS-field-named structured arrays
-        (e.g. x0/x1, energy). The manager-side history expects mapped fields (x, f)
-        unless the user explicitly requested otherwise.
-        """
+        to_map = {
+            internal: vocs_fields
+            for internal, vocs_fields in mapping.items()
+            if internal in output_names
+            and not all(f in output_names for f in vocs_fields)
+            and all(f in arr.dtype.names for f in vocs_fields)
+        }
+        if to_map:
+            arr = map_numpy_array(arr, mapping=to_map)
+
+        to_unmap = {
+            internal: vocs_fields
+            for internal, vocs_fields in mapping.items()
+            if internal in arr.dtype.names
+            and all(f in output_names for f in vocs_fields)
+            and internal not in output_names
+        }
+        if to_unmap:
+            arr = unmap_numpy_array(arr, mapping=to_unmap)
+
+        return arr
+
+    def _get_initial_suggest(self, libE_info) -> npt.NDArray:
+        """Get initial batch from a LibensembleGenerator."""
         initial_batch = self.specs.get("initial_batch_size") or self.specs.get("batch_size") or libE_info["batch_size"]
         H_out = self.gen.suggest_numpy(initial_batch)
-        return map_numpy_array(H_out, mapping=getattr(self.gen, "variables_mapping", {}))
+        return self._align_output_fields(H_out)
 
     def _get_points_updates(self, batch_size: int) -> (npt.NDArray, list):
-        numpy_out = self.gen.suggest_numpy(batch_size)
-        numpy_out = map_numpy_array(numpy_out, mapping=getattr(self.gen, "variables_mapping", {}))
+        numpy_out = self._align_output_fields(self.gen.suggest_numpy(batch_size))
         if callable(getattr(self.gen, "suggest_updates", None)):
             updates = self.gen.suggest_updates()
+            if updates:
+                updates = [self._align_output_fields(u) for u in updates]
         else:
             updates = None
         return numpy_out, updates
 
+    def _unmap_for_ingest(self, x: npt.NDArray) -> npt.NDArray:
+        mapping = getattr(self.gen, "variables_mapping", {})
+        if not mapping or x is None:
+            return x
+        to_unmap = {
+            internal: vocs_fields
+            for internal, vocs_fields in mapping.items()
+            if internal in x.dtype.names and not any(f in x.dtype.names for f in vocs_fields)
+        }
+        if not to_unmap:
+            return x
+        return unmap_numpy_array(x, mapping=to_unmap)
+
     def _convert_ingest(self, x: npt.NDArray) -> list:
-        self.gen.ingest_numpy(unmap_numpy_array(x, mapping=getattr(self.gen, "variables_mapping", {})))
+        self.gen.ingest_numpy(self._unmap_for_ingest(x))
 
     def _convert_initial_ingest(self, x: npt.NDArray) -> list:
-        self.gen.ingest_numpy(unmap_numpy_array(x, mapping=getattr(self.gen, "variables_mapping", {})))
+        self.gen.ingest_numpy(self._unmap_for_ingest(x))
 
 
 class LibensembleGenThreadRunner(StandardGenRunner):

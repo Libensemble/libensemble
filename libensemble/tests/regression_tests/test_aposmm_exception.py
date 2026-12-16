@@ -47,8 +47,6 @@ if __name__ == "__main__":
         variables={
             "x0": [0, 2 * np.pi],
             "x1": [-np.pi / 2, 3 * np.pi / 2],
-            "x0_on_cube": [0, 1],
-            "x1_on_cube": [0, 1],
         },
         objectives={"f": "MINIMIZE"},
     )
@@ -59,7 +57,6 @@ if __name__ == "__main__":
         initial_sample_size=100,
         variables_mapping={
             "x": ["x0", "x1"],
-            "x_on_cube": ["x0_on_cube", "x1_on_cube"],
             "f": ["f"],
         },
         localopt_method="LN_BOBYQA",
@@ -77,8 +74,8 @@ if __name__ == "__main__":
     exception_raised = False
     try:
         ensemble.run(sim_max=1000)
-    except Exception:
-        if ensemble.is_manager:
+    except Exception as exc:
+        if ensemble.is_manager and "APOSMMException" in str(exc):
             exception_raised = True
 
     if ensemble.is_manager:

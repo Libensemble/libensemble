@@ -1,18 +1,18 @@
 import copy
 import warnings
 from math import gamma, pi, sqrt
-from typing import Any, Dict, List, Optional
+from typing import Any
 
 import numpy as np
 from gest_api.vocs import VOCS
 from numpy import typing as npt
 
-from libensemble.generators import PersistentGenInterfacer
-from libensemble.message_numbers import EVAL_GEN_TAG, PERSIS_STOP
-from libensemble.utils.misc import map_numpy_array
+from libensemble.generators import LibensembleGenerator
+from libensemble.message_numbers import EVAL_GEN_TAG, FINISHED_PERSISTENT_GEN_TAG, PERSIS_STOP
+from libensemble.utils.misc import map_numpy_array, np_to_list_dicts, unmap_numpy_array
 
 
-class APOSMM(PersistentGenInterfacer):
+class APOSMM(LibensembleGenerator):
     """
     APOSMM coordinates multiple local optimization runs, dramatically reducing time for
     discovering multiple minima on parallel systems.
@@ -173,9 +173,9 @@ class APOSMM(PersistentGenInterfacer):
         max_active_runs: int,
         initial_sample_size: int,
         History: npt.NDArray = [],
-        sample_points: Optional[npt.NDArray] = None,
+        sample_points: npt.NDArray | None = None,
         localopt_method: str = "scipy_Nelder-Mead",
-        rk_const: Optional[float] = None,
+        rk_const: float | None = None,
         xtol_abs: float = 1e-6,
         ftol_abs: float = 1e-6,
         opt_return_codes: list[int] = [0],
@@ -186,17 +186,35 @@ class APOSMM(PersistentGenInterfacer):
         **kwargs,
     ) -> None:
 
-        from libensemble.gen_funcs.persistent_aposmm import aposmm
+        from libensemble.gen_funcs.aposmm_localopt_support import LocalOptInterfacer
+        from libensemble.gen_funcs.persistent_aposmm import (
+            add_k_sample_points_to_local_H,
+            add_to_local_H,
+            clean_up_and_stop,
+            decide_where_to_start_localopt,
+            initialize_APOSMM,
+            initialize_children,
+            initialize_dists_and_inds,
+            update_history_dist,
+            update_history_optimal,
+        )
+
+        self._add_k_sample_points = add_k_sample_points_to_local_H
+        self._add_to_local_H = add_to_local_H
+        self._clean_up_and_stop = clean_up_and_stop
+        self._decide_where_to_start = decide_where_to_start_localopt
+        self._initialize_dists_and_inds = initialize_dists_and_inds
+        self._update_history_dist = update_history_dist
+        self._update_history_optimal = update_history_optimal
+        self._LocalOptInterfacer = LocalOptInterfacer
 
         self.vocs = vocs
 
         variables_mapping = kwargs.get("variables_mapping", {})
         self._internal_vocs_fields = list(variables_mapping.get("x_on_cube", []))
 
-        gen_specs: Dict[str, Any] = {}
-        gen_specs["user"] = {}
-        libE_info: Dict[str, Any] = {}
-        gen_specs["gen_f"] = aposmm
+        gen_specs: dict[str, Any] = {"user": {}}
+        persis_info: dict[str, Any] = {}
         FIELDS = [
             "initial_sample_size",
             "sample_points",
@@ -217,7 +235,7 @@ class APOSMM(PersistentGenInterfacer):
             if val is not None:
                 gen_specs["user"][k] = val
 
-        super().__init__(vocs, History, {}, gen_specs, libE_info, **kwargs)
+        super().__init__(vocs, History, persis_info, gen_specs, {}, **kwargs)
         self.variables_mapping.pop("x_on_cube", None)
 
         x_mapping = self.variables_mapping.get("x", [])
@@ -245,55 +263,51 @@ class APOSMM(PersistentGenInterfacer):
         if "components" in kwargs or "components" in gen_specs.get("user", {}):
             gen_specs["persis_in"].append("fvec")
 
-        # SH - Need to know if this is gen_on_manager or not.
-        self.persis_info["nworkers"] = gen_specs["user"].get("max_active_runs")
-        self.all_local_minima: List[npt.NDArray] = []
-        self._suggest_idx = 0
-        self._last_suggest: Optional[npt.NDArray] = None
-        self._ingest_buf: Optional[npt.NDArray] = None
-        self._n_buffd_results = 0
-        self._told_initial_sample = False
-        self._first_called_method: Optional[str] = None
-        self._last_call: Optional[str] = None
-        self._last_num_points = 0
+        # Initialize APOSMM internal state directly (in-process, no QCommProcess wrapper)
+        user_specs = gen_specs["user"]
+        libE_info: dict[str, Any] = {"comm": []}
+        init_H = self._add_internal_coordinates(History) if len(History) else History
+        self._n, self._n_s, self._rk_const, self._ld, self._mu, self._nu, _, self.local_H = initialize_APOSMM(
+            init_H, user_specs, libE_info
+        )
+        (
+            self._local_opters,
+            self._sim_id_to_child_inds,
+            self._run_order,
+            self._run_pts,
+            self._total_runs,
+            self._ended_runs,
+            self._fields_to_pass,
+        ) = initialize_children(user_specs)
 
-    def _slot_in_data(self, results):
-        """Slot in libE_calc_in and trial data into corresponding array fields. *Initial sample only!!*"""
-        for name in results.dtype.names:
-            if name == "_id":
-                self._ingest_buf["sim_id"][self._n_buffd_results : self._n_buffd_results + len(results)] = results[
-                    "_id"
-                ]
-            else:
-                self._ingest_buf[name][self._n_buffd_results : self._n_buffd_results + len(results)] = results[name]
+        self._user_specs = user_specs
+        self._max_active_runs = max_active_runs
+        self._rng = np.random.default_rng(random_seed)
 
-    def _enough_initial_sample(self):
-        return (
-            self._n_buffd_results >= int(self.gen_specs["user"]["initial_sample_size"])
-        ) or self._told_initial_sample
+        self.all_local_minima: list[npt.NDArray] = []
+        self._told_initial_sample = int(self._n_s) >= int(user_specs["initial_sample_size"])
+        self._first_called_method: str | None = None
+        self._initial_sample_generated = False
+        self._initial_suggest_idx = 0
+        self._suggest_buf: list[int] = []
+        self._pending_results: list[npt.NDArray] = []
+        self._first_pass = True
+        self._stopped = False
+        self.gen_result: tuple[npt.NDArray | list | None, dict | None, int | None] | None = None
 
-    def _ready_to_suggest_genf(self):
-        """
-        We're presumably ready to be suggested IF:
-        - When we're working on the initial sample:
-            - We have no _last_suggest cached
-            - all points given out have returned AND we've been suggested *at least* as many points as we cached
-        - When we're done with the initial sample:
-            - we've been suggested *at least* as many points as we cached
-            - we've just ingested some results
-        """
-        if not self._told_initial_sample and self._last_suggest is not None:
-            cond = all([i in self._ingest_buf["sim_id"] for i in self._last_suggest["sim_id"]])
-        else:
-            cond = True
-        return self._last_suggest is None or (cond and (self._suggest_idx >= len(self._last_suggest)))
+    def _cleanup_local_opters(self) -> None:
+        """Terminate all running local optimizer child processes."""
+        if self._local_opters:
+            self._clean_up_and_stop(self._local_opters)
+            self._local_opters.clear()
 
     def _add_internal_coordinates(self, results: npt.NDArray) -> npt.NDArray:
         if results is None or not len(results):
             return results
 
-        if "x" not in results.dtype.names:
-            results = map_numpy_array(results, self.variables_mapping)
+        pending_mapping = {k: v for k, v in self.variables_mapping.items() if k not in results.dtype.names}
+        if pending_mapping:
+            results = map_numpy_array(results, pending_mapping)
         if "x" not in results.dtype.names:
             raise ValueError("APOSMM ingest data must include the 'x' variable.")
 
@@ -314,9 +328,13 @@ class APOSMM(PersistentGenInterfacer):
 
         lb = self.gen_specs["user"]["lb"]
         ub = self.gen_specs["user"]["ub"]
-        results["x_on_cube"] = (results["x"] - lb) / (ub - lb)
+        x_vals = np.asarray(results["x"], dtype=float)
+        if x_vals.ndim == 1 and len(lb) == 1:
+            x_vals = x_vals[:, np.newaxis]
+        x_on_cube = (x_vals - lb) / (ub - lb)
         if self.gen_specs["user"].get("periodic"):
-            results["x_on_cube"] %= 1
+            x_on_cube %= 1
+        results["x_on_cube"] = x_on_cube if results["x_on_cube"].ndim == 2 else x_on_cube.reshape(-1)
         return results
 
     def _remove_internal_coordinates(self, results: npt.NDArray) -> npt.NDArray:
@@ -332,78 +350,321 @@ class APOSMM(PersistentGenInterfacer):
             public_results[name] = results[name]
         return public_results
 
-    def suggest_numpy(self, num_points: int = 0) -> npt.NDArray:
+    def _slot_in_data(self, results: npt.NDArray) -> None:
+        """Slot ingested results into local_H during the initial sample phase."""
+        n_new = len(results)
+        if n_new == 0:
+            return
+
+        has_valid_sim_ids = (
+            self._initial_sample_generated
+            and "sim_id" in results.dtype.names
+            and np.all((results["sim_id"] >= 0) & (results["sim_id"] < len(self.local_H)))
+        )
+
+        if has_valid_sim_ids:
+            for row in results:
+                idx = int(row["sim_id"])
+                for name in results.dtype.names:
+                    if name == "sim_id":
+                        continue
+                    if name in self.local_H.dtype.names:
+                        self.local_H[name][idx] = row[name]
+                self.local_H["sim_ended"][idx] = True
+        elif self._initial_sample_generated:
+            pending_inds = np.where(~self.local_H["sim_ended"])[0]
+            if len(pending_inds) < n_new:
+                extra = n_new - len(pending_inds)
+                old_len = len(self.local_H)
+                self.local_H.resize(old_len + extra, refcheck=False)
+                self._initialize_dists_and_inds(self.local_H, extra)
+                self.local_H["sim_id"][old_len:] = np.arange(old_len, old_len + extra)
+                pending_inds = np.concatenate([pending_inds, np.arange(old_len, old_len + extra)])
+            target_inds = pending_inds[:n_new]
+            for row, idx in zip(results, target_inds):
+                for name in results.dtype.names:
+                    if name == "sim_id":
+                        continue
+                    if name in self.local_H.dtype.names:
+                        self.local_H[name][idx] = row[name]
+                self.local_H["sim_ended"][idx] = True
+        else:
+            start_idx = len(self.local_H)
+            self.local_H.resize(start_idx + n_new, refcheck=False)
+            self._initialize_dists_and_inds(self.local_H, n_new)
+            self.local_H["sim_id"][start_idx : start_idx + n_new] = np.arange(start_idx, start_idx + n_new)
+            for name in results.dtype.names:
+                if name == "sim_id":
+                    continue
+                if name in self.local_H.dtype.names:
+                    self.local_H[name][start_idx : start_idx + n_new] = results[name]
+            self.local_H["sim_ended"][start_idx : start_idx + n_new] = True
+
+        self._n_s = int(np.sum(self.local_H["sim_ended"] & ~self.local_H["local_pt"]))
+        self._update_history_dist(self.local_H, self._n)
+
+    def _empty_public_out(self) -> npt.NDArray:
+        out_fields = [i[0] for i in self.gen_specs["out"]]
+        empty = np.zeros(0, dtype=[(name, self.local_H.dtype[name]) for name in out_fields])
+        return self._remove_internal_coordinates(empty)
+
+    def _apply_pending_results(self, pending_batches: list[npt.NDArray]) -> int:
+        """Apply pending ingested result batches into local_H and return total row count."""
+        n_r = 0
+        for calc_in in pending_batches:
+            for name in ["f", "x_on_cube", "grad", "fvec"]:
+                if name in self._fields_to_pass:
+                    assert name in calc_in.dtype.names, (
+                        name
+                        + " must be returned to persistent_aposmm for localopt_method: "
+                        + self._user_specs["localopt_method"]
+                    )
+            if "sim_id" not in calc_in.dtype.names:
+                raise ValueError("APOSMM ingest data after initial sample must include 'sim_id' or '_id'.")
+            for row in calc_in:
+                sim_id = int(row["sim_id"])
+                if sim_id < 0 or sim_id >= len(self.local_H):
+                    raise IndexError(f"Unknown sim_id {sim_id} ingested after initial sample phase.")
+                self.local_H["sim_ended"][sim_id] = True
+                for name in calc_in.dtype.names:
+                    if name in self.local_H.dtype.names:
+                        self.local_H[name][sim_id] = row[name]
+            n_r += len(calc_in)
+
+        self._n_s = int(np.sum(self.local_H["sim_ended"] & ~self.local_H["local_pt"]))
+        self._update_history_dist(self.local_H, self._n)
+        return n_r
+
+    def _step_aposmm(self) -> None:
+        """Advance local optimizers with pending results, start new runs, and queue next points."""
+        from libensemble.gen_funcs.aposmm_localopt_support import ConvergedMsg
+
+        new_opt_inds: list[int] = []
+        new_inds: list[int] = []
+        n_r = 0
+
+        if self._pending_results:
+            pending_batches = self._pending_results
+            self._pending_results = []
+            n_r = self._apply_pending_results(pending_batches)
+
+            if np.sum(self.local_H["local_min"]) >= self._user_specs.get("stop_after_k_minima", np.inf) or len(
+                self._ended_runs
+            ) >= self._user_specs.get("stop_after_k_runs", np.inf):
+                self._cleanup_local_opters()
+                self._stopped = True
+                return
+
+            for calc_in in pending_batches:
+                for row in calc_in:
+                    sim_id = int(row["sim_id"])
+                    if self._sim_id_to_child_inds.get(sim_id):
+                        for child_idx in self._sim_id_to_child_inds[sim_id]:
+                            if child_idx not in self._local_opters:
+                                continue
+                            x_new = self._local_opters[child_idx].iterate(row[self._fields_to_pass])
+                            if isinstance(x_new, ConvergedMsg):
+                                x_opt = x_new.x
+                                opt_flag = x_new.opt_flag
+                                opt_ind = self._update_history_optimal(
+                                    x_opt,
+                                    opt_flag,
+                                    self.local_H,
+                                    self._run_order[child_idx],
+                                )
+                                new_opt_inds.append(opt_ind)
+                                self._local_opters.pop(child_idx)
+                                self._ended_runs.append(child_idx)
+                            else:
+                                self._add_to_local_H(self.local_H, x_new, self._user_specs, local_flag=1, on_cube=True)
+                                new_inds.append(len(self.local_H) - 1)
+                                sid = int(self.local_H[-1]["sim_id"])
+                                self._run_order[child_idx].append(sid)
+                                self._run_pts[child_idx].append(x_new)
+                                if sid in self._sim_id_to_child_inds:
+                                    self._sim_id_to_child_inds[sid] += (child_idx,)
+                                else:
+                                    self._sim_id_to_child_inds[sid] = (child_idx,)
+
+        starting_inds = self._decide_where_to_start(
+            self.local_H,
+            self._n,
+            self._n_s,
+            self._rk_const,
+            self._ld,
+            self._mu,
+            self._nu,
+        )
+
+        for ind in starting_inds:
+            if len([p for p in self._local_opters.values() if p.is_running]) < self._max_active_runs:
+                self.local_H["started_run"][ind] = 1
+                local_opter = self._LocalOptInterfacer(
+                    self._user_specs,
+                    self.local_H[ind]["x_on_cube"],
+                    self.local_H[ind]["f"] if "f" in self._fields_to_pass else self.local_H[ind]["fvec"],
+                    self.local_H[ind]["grad"] if "grad" in self._fields_to_pass else None,
+                )
+                self._local_opters[self._total_runs] = local_opter
+                x_new = local_opter.iterate(self.local_H[ind][self._fields_to_pass])
+                self._add_to_local_H(self.local_H, x_new, self._user_specs, local_flag=1, on_cube=True)
+                new_inds.append(len(self.local_H) - 1)
+                sid = int(self.local_H[-1]["sim_id"])
+                self._run_order[self._total_runs] = [ind, sid]
+                self._run_pts[self._total_runs] = [self.local_H[ind]["x_on_cube"], x_new]
+                if sid in self._sim_id_to_child_inds:
+                    self._sim_id_to_child_inds[sid] += (self._total_runs,)
+                else:
+                    self._sim_id_to_child_inds[sid] = (self._total_runs,)
+                self._total_runs += 1
+
+        if self._first_pass:
+            num_samples = self._max_active_runs - 1 - len(new_inds)
+            self._first_pass = False
+        else:
+            num_samples = n_r - len(new_inds)
+
+        if num_samples > 0:
+            self._add_k_sample_points(
+                num_samples,
+                self._user_specs,
+                self.persis_info,
+                self._n,
+                [],
+                self.local_H,
+                self._sim_id_to_child_inds,
+                self._rng,
+            )
+            new_inds.extend(range(len(self.local_H) - num_samples, len(self.local_H)))
+
+        if new_opt_inds:
+            out_fields = [i[0] for i in self.gen_specs["out"]]
+            opt_rows = self.local_H[new_opt_inds][out_fields].copy()
+            min_idxs = opt_rows["local_min"]
+            if min_idxs.any():
+                self.all_local_minima.append(opt_rows[min_idxs])
+
+        self._suggest_buf.extend(new_inds)
+
+    def suggest_numpy(self, num_points: int | None = 0) -> npt.NDArray:
         """Request the next set of points to evaluate, as a NumPy array."""
+        out_fields = [i[0] for i in self.gen_specs["out"]]
+        num_points = num_points or 0
 
         if self._first_called_method is None:
             self._first_called_method = "suggest"
-            self.gen_specs["user"]["generate_sample_points"] = True
 
-        if self._ready_to_suggest_genf():
-            self._suggest_idx = 0
-            if self._last_call == "suggest" and num_points == 0 and self._last_num_points == 0:
-                self.finalize()
+        if not self._told_initial_sample:
+            total = int(self._user_specs["initial_sample_size"])
+            if not self._initial_sample_generated:
+                self._add_k_sample_points(
+                    total,
+                    self._user_specs,
+                    self.persis_info,
+                    self._n,
+                    [],
+                    self.local_H,
+                    self._sim_id_to_child_inds,
+                    self._rng,
+                )
+                self._initial_sample_generated = True
+                self._initial_suggest_idx = len(self.local_H) - total
+                self._initial_sample_end = len(self.local_H)
+
+            if self._initial_suggest_idx >= self._initial_sample_end:
                 raise RuntimeError("Cannot suggest points since APOSMM is currently expecting to receive a sample")
-            self._last_suggest = super().suggest_numpy(num_points)
-            assert self._last_suggest is not None
 
-            if self._last_suggest["local_min"].any():  # filter out local minima rows
-                min_idxs = self._last_suggest["local_min"]
-                self.all_local_minima.append(self._last_suggest[min_idxs])
-                self._last_suggest = self._last_suggest[~min_idxs]
+            k = num_points if num_points > 0 else (self._initial_sample_end - self._initial_suggest_idx)
+            start = self._initial_suggest_idx
+            end = min(start + k, self._initial_sample_end)
+            result = self.local_H[start:end][out_fields].copy()
+            self._initial_suggest_idx = end
+            return self._remove_internal_coordinates(result)
 
-        if num_points > 0:  # we've been suggested for a selection of the last suggest
-            assert self._last_suggest is not None
-            results = np.copy(self._last_suggest[self._suggest_idx : self._suggest_idx + num_points])
-            self._suggest_idx += num_points
+        if self._stopped:
+            return self._empty_public_out()
 
+        if self._first_pass or self._pending_results:
+            try:
+                self._step_aposmm()
+            except Exception:
+                self._cleanup_local_opters()
+                raise
+
+        if self._stopped:
+            return self._empty_public_out()
+
+        if not self._suggest_buf:
+            raise RuntimeError("Cannot suggest points since APOSMM is currently expecting to receive a sample")
+
+        if num_points > 0:
+            inds = self._suggest_buf[:num_points]
+            self._suggest_buf = self._suggest_buf[num_points:]
         else:
-            results = np.copy(self._last_suggest)
-            self._last_suggest = None
+            inds = self._suggest_buf
+            self._suggest_buf = []
 
-        self._last_call = "suggest"
-        self._last_num_points = num_points
-        return self._remove_internal_coordinates(results)
+        result = self.local_H[inds][out_fields].copy()
+        return self._remove_internal_coordinates(result)
 
     def ingest_numpy(self, results: npt.NDArray, tag: int = EVAL_GEN_TAG) -> None:
+        """Send the results of evaluations to the generator."""
+        if results is None:
+            if tag == PERSIS_STOP:
+                self.finalize()
+            return
 
         if self._first_called_method is None:
             self._first_called_method = "ingest"
-            self.gen_specs["user"]["generate_sample_points"] = False
 
-        if results is not None:
-            results = self._add_internal_coordinates(results)
-
-        if (results is None and tag == PERSIS_STOP) or self._told_initial_sample:
-            super().ingest_numpy(results, tag)
-            self._last_call = "ingest"
+        if len(results) == 0:
             return
 
-        # Initial sample buffering here:
+        results = self._add_internal_coordinates(results)
 
-        if self._n_buffd_results == 0:
-            # Create a dtype that includes sim_id but excludes _id
-            descr = [d for d in results.dtype.descr if d[0] != "_id"]
-            if "sim_id" not in [d[0] for d in descr]:
-                descr.append(("sim_id", int))
-            self._ingest_buf = np.zeros(self.gen_specs["user"]["initial_sample_size"], dtype=descr)
+        if not self._told_initial_sample:
+            self._slot_in_data(results)
+            if self._n_s >= int(self._user_specs["initial_sample_size"]):
+                self._told_initial_sample = True
+            return
 
-        if not self._enough_initial_sample():
-            self._slot_in_data(np.copy(results))
-            self._n_buffd_results += len(results)
+        self._pending_results.append(results.copy())
 
-        if self._enough_initial_sample():
-            assert self._ingest_buf is not None
-            if "sim_id" in results.dtype.names and not self._told_initial_sample:
-                self._ingest_buf["sim_id"] = range(len(self._ingest_buf))
-            super().ingest_numpy(self._ingest_buf, tag)
-            self._told_initial_sample = True
-            self._n_buffd_results = 0
-
-        self._last_call = "ingest"
-
-    def suggest_updates(self) -> List[npt.NDArray]:
+    def suggest_updates(self) -> list[npt.NDArray]:
         """Request a list of NumPy arrays containing entries that have been identified as minima."""
         minima = copy.deepcopy(self.all_local_minima)
         self.all_local_minima = []
         return [self._remove_internal_coordinates(item) for item in minima]
+
+    def setup(self) -> None:
+        """Reject legacy setup calls; direct APOSMM initializes in its constructor."""
+        raise RuntimeError("Direct APOSMM does not require setup().")
+
+    def finalize(self) -> None:
+        """Stop all local optimizer processes and store the final history."""
+        if self._first_called_method is None:
+            raise RuntimeError("Generator has not been started.")
+        if self._pending_results:
+            pending_batches = self._pending_results
+            self._pending_results = []
+            self._apply_pending_results(pending_batches)
+        self._cleanup_local_opters()
+        self.persis_info["run_order"] = self._run_order
+        self.gen_result = (self.local_H, self.persis_info, FINISHED_PERSISTENT_GEN_TAG)
+
+    def export(
+        self, vocs_field_names: bool = False, as_dicts: bool = False
+    ) -> tuple[npt.NDArray | list | None, dict | None, int | None]:
+        """Return the APOSMM history, persistent information, and exit tag."""
+        if self.gen_result is None:
+            return (None, None, None)
+
+        local_H, persis_info, tag = self.gen_result
+        if vocs_field_names and local_H is not None and self.variables_mapping:
+            local_H = unmap_numpy_array(local_H, self.variables_mapping)
+        if as_dicts and local_H is not None:
+            if vocs_field_names and self.variables_mapping:
+                local_H = np_to_list_dicts(local_H, self.variables_mapping)
+            else:
+                local_H = np_to_list_dicts(local_H)
+        return (local_H, persis_info, tag)
