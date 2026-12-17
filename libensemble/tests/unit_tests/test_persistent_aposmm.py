@@ -844,6 +844,67 @@ def test_aposmm_internal_slot_in_data_with_id():
 
 
 @pytest.mark.extra
+def test_aposmm_initial_sample_ingest_without_valid_ids():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=4)
+    points = aposmm.suggest(4)
+
+    first = [{k: v for k, v in point.items() if k != "_id"} for point in points[:2]]
+    for i, point in enumerate(first):
+        point["energy"] = float(i + 1)
+    aposmm.ingest(first)
+    np.testing.assert_array_equal(aposmm.local_H["sim_ended"], [True, True, False, False])
+    np.testing.assert_array_equal(aposmm.local_H["f"][:2], [1.0, 2.0])
+    assert aposmm._n_s == 2
+
+    remaining = [dict(points[2], energy=3.0), dict(points[3], energy=4.0), dict(points[0], energy=5.0)]
+    remaining[-1]["_id"] = 999
+    aposmm.ingest(remaining)
+    np.testing.assert_array_equal(aposmm.local_H["sim_id"], np.arange(5))
+    np.testing.assert_array_equal(aposmm.local_H["sim_ended"], np.ones(5, dtype=bool))
+    np.testing.assert_array_equal(aposmm.local_H["f"], [1.0, 2.0, 3.0, 4.0, 5.0])
+    np.testing.assert_allclose(aposmm.local_H["x"][4], [points[0]["core"], points[0]["edge"]])
+    assert aposmm._n_s == 5
+    assert aposmm._told_initial_sample
+    aposmm.finalize()
+
+
+@pytest.mark.extra
+def test_aposmm_ingest_none_and_stop():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+    from libensemble.message_numbers import FINISHED_PERSISTENT_GEN_TAG, PERSIS_STOP
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=3)
+    aposmm.ingest_numpy(None)
+    assert aposmm.export() == (None, None, None)
+    assert aposmm._first_called_method is None
+
+    points = aposmm.suggest(3)
+    for i, point in enumerate(points):
+        point["energy"] = float(i)
+    aposmm.ingest(points)
+    aposmm.ingest([dict(points[0], energy=10.0)])
+    assert len(aposmm._pending_results) == 1
+    aposmm.ingest_numpy(None)
+    assert len(aposmm._pending_results) == 1
+    assert aposmm.export() == (None, None, None)
+
+    aposmm.ingest_numpy(None, PERSIS_STOP)
+    history, persis_info, tag = aposmm.export()
+    assert tag == FINISHED_PERSISTENT_GEN_TAG
+    assert history["f"][0] == 10.0
+    assert not aposmm._pending_results
+    assert persis_info["run_order"] == {}
+
+
+@pytest.mark.extra
 def test_aposmm_consecutive_ingest_and_no_local_min_leak():
     """Verify consecutive ingests in main phase are all processed and suggest never returns local_min rows."""
 
