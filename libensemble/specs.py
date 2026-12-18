@@ -356,11 +356,15 @@ class GenSpecs(BaseModel):
         if self.generator is not None and hasattr(self.generator, "gen_specs"):
             internal_fields = getattr(self.generator, "internal_fields", [])
             gen_out = self.generator.gen_specs.get("out", [])
+            mapped_vars = getattr(self.generator, "variables_mapping", {})
             existing_names = {f[0] for f in self.outputs}
             for field in gen_out:
-                if field[0] not in internal_fields and field[0] not in existing_names:
-                    self.outputs.append(field)
-                    existing_names.add(field[0])
+                if field[0] in internal_fields or field[0] in existing_names:
+                    continue
+                if field[0] in mapped_vars and all(v in existing_names for v in mapped_vars[field[0]]):
+                    continue
+                self.outputs.append(field)
+                existing_names.add(field[0])
 
         # Add _id field if generator returns_id is True
         if self.generator is not None and getattr(self.generator, "returns_id", False):

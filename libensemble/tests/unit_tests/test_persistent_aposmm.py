@@ -803,7 +803,7 @@ def test_aposmm_add_internal_coordinates_with_internal_vocs_fields():
 
 @pytest.mark.extra
 def test_aposmm_internal_slot_in_data_with_id():
-    """Test _slot_in_data with _id field handling."""
+    """Test initial sample ingest handles out-of-order _id slotting into local_H."""
 
     from gest_api.vocs import VOCS
 
@@ -829,17 +829,315 @@ def test_aposmm_internal_slot_in_data_with_id():
         variables_mapping=variables_mapping,
         localopt_method="scipy_Nelder-Mead",
     )
-    dtype = [("_id", int), ("core", float), ("edge", float), ("energy", float)]
-    results = np.zeros(3, dtype=dtype)
-    results["_id"] = [10, 11, 12]
-    results["core"] = [-1.0, 0.0, 1.0]
-    results["edge"] = [-1.0, 0.0, 1.0]
-    results["energy"] = [1.0, 2.0, 3.0]
+    suggested = my_aposmm.suggest(10)
+    assert all("_id" in pt for pt in suggested)
 
-    # Set up the ingest buffer
-    my_aposmm._ingest_buf = np.zeros(10, dtype=[("sim_id", int), ("core", float), ("edge", float), ("energy", float)])
-    my_aposmm._slot_in_data(results)
-    assert list(my_aposmm._ingest_buf["sim_id"][:3]) == [10, 11, 12]
+    # Ingest a subset out of order by _id and verify it lands at the matching local_H rows
+    subset = [dict(suggested[5], energy=50.0), dict(suggested[2], energy=20.0), dict(suggested[8], energy=80.0)]
+    my_aposmm.ingest(subset)
+
+    assert my_aposmm.local_H["f"][5] == 50.0 and my_aposmm.local_H["sim_ended"][5]
+    assert my_aposmm.local_H["f"][2] == 20.0 and my_aposmm.local_H["sim_ended"][2]
+    assert my_aposmm.local_H["f"][8] == 80.0 and my_aposmm.local_H["sim_ended"][8]
+    assert not my_aposmm.local_H["sim_ended"][0]
+    assert my_aposmm._n_s == 3
+
+
+@pytest.mark.extra
+def test_aposmm_initial_sample_ingest_without_valid_ids():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=4)
+    points = aposmm.suggest(4)
+
+    first = [{k: v for k, v in point.items() if k != "_id"} for point in points[:2]]
+    for i, point in enumerate(first):
+        point["energy"] = float(i + 1)
+    aposmm.ingest(first)
+    np.testing.assert_array_equal(aposmm.local_H["sim_ended"], [True, True, False, False])
+    np.testing.assert_array_equal(aposmm.local_H["f"][:2], [1.0, 2.0])
+    assert aposmm._n_s == 2
+
+    remaining = [dict(points[2], energy=3.0), dict(points[3], energy=4.0), dict(points[0], energy=5.0)]
+    remaining[-1]["_id"] = 999
+    aposmm.ingest(remaining)
+    np.testing.assert_array_equal(aposmm.local_H["sim_id"], np.arange(5))
+    np.testing.assert_array_equal(aposmm.local_H["sim_ended"], np.ones(5, dtype=bool))
+    np.testing.assert_array_equal(aposmm.local_H["f"], [1.0, 2.0, 3.0, 4.0, 5.0])
+    np.testing.assert_allclose(aposmm.local_H["x"][4], [points[0]["core"], points[0]["edge"]])
+    assert aposmm._n_s == 5
+    assert aposmm._told_initial_sample
+    aposmm.finalize()
+
+
+@pytest.mark.extra
+def test_aposmm_ingest_first_scalar_coordinates_and_ids():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+
+    vocs = VOCS(variables={"position": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=3)
+    aposmm.ingest([{"position": -2.0, "energy": 4.0, "_id": 42, "measurement": 10.0}])
+
+    np.testing.assert_array_equal(aposmm.local_H["sim_id"], [0])
+    np.testing.assert_allclose(aposmm.local_H["x"][:, 0], [-2.0])
+    np.testing.assert_allclose(aposmm.local_H["x_on_cube"][:, 0], [0.0])
+    np.testing.assert_array_equal(aposmm.local_H["f"], [4.0])
+    np.testing.assert_array_equal(aposmm.local_H["sim_ended"], [True])
+    assert "measurement" not in aposmm.local_H.dtype.names
+    assert aposmm._n_s == 1
+    assert not aposmm._told_initial_sample
+    aposmm.finalize()
+
+
+@pytest.mark.extra
+def test_aposmm_ingest_first_scalar_batch():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+
+    vocs = VOCS(variables={"position": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=3)
+    aposmm.ingest(
+        [
+            {"position": -2.0, "energy": 4.0, "_id": 42},
+            {"position": 0.0, "energy": 0.0, "_id": 43},
+        ]
+    )
+    np.testing.assert_array_equal(aposmm.local_H["sim_id"], [0, 1])
+    np.testing.assert_allclose(aposmm.local_H["x"][:, 0], [-2.0, 0.0])
+    np.testing.assert_allclose(aposmm.local_H["x_on_cube"][:, 0], [0.0, 0.5])
+    aposmm.finalize()
+
+
+@pytest.mark.extra
+def test_aposmm_rejects_scalar_x_for_multidimensional_problem():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=3)
+    results = np.array([(0.1, 1.0), (0.2, 2.0)], dtype=[("x", float), ("f", float)])
+    with pytest.raises(ValueError, match="Scalar 'x' is only valid"):
+        aposmm.ingest_numpy(results)
+    assert len(aposmm.local_H) == 0
+    aposmm.finalize()
+
+
+@pytest.mark.extra
+@pytest.mark.parametrize("invalid_id", [None, -1, 2])
+def test_aposmm_rejects_invalid_main_phase_ids(invalid_id):
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+
+    vocs = VOCS(variables={"position": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=2)
+    points = aposmm.suggest(2)
+    for point in points:
+        point["energy"] = point["position"] ** 2
+    aposmm.ingest(points)
+    previous_history = aposmm.local_H.copy()
+
+    result = dict(points[0], energy=10.0)
+    if invalid_id is None:
+        del result["_id"]
+        error, message = ValueError, "must include 'sim_id' or '_id'"
+    else:
+        result["_id"] = invalid_id
+        error, message = IndexError, f"Unknown sim_id {invalid_id}"
+    aposmm.ingest([result])
+    with pytest.raises(error, match=message):
+        aposmm.suggest(1)
+    np.testing.assert_array_equal(aposmm.local_H, previous_history)
+    aposmm.finalize()
+
+
+@pytest.mark.extra
+def test_aposmm_ingest_none_and_stop():
+    from gest_api.vocs import VOCS
+
+    from libensemble.gen_classes import APOSMM
+    from libensemble.message_numbers import FINISHED_PERSISTENT_GEN_TAG, PERSIS_STOP
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=2, initial_sample_size=3)
+    aposmm.ingest_numpy(None)
+    assert aposmm.export() == (None, None, None)
+    assert aposmm._first_called_method is None
+
+    points = aposmm.suggest(3)
+    for i, point in enumerate(points):
+        point["energy"] = float(i)
+    aposmm.ingest(points)
+    aposmm.ingest([dict(points[0], energy=10.0)])
+    assert len(aposmm._pending_results) == 1
+    aposmm.ingest_numpy(None)
+    assert len(aposmm._pending_results) == 1
+    assert aposmm.export() == (None, None, None)
+
+    aposmm.ingest_numpy(None, PERSIS_STOP)
+    history, persis_info, tag = aposmm.export()
+    assert tag == FINISHED_PERSISTENT_GEN_TAG
+    assert history["f"][0] == 10.0
+    assert not aposmm._pending_results
+    assert persis_info["run_order"] == {}
+
+
+@pytest.mark.extra
+def test_aposmm_consecutive_ingest_and_no_local_min_leak():
+    """Verify consecutive ingests in main phase are all processed and suggest never returns local_min rows."""
+
+    from gest_api.vocs import VOCS
+
+    import libensemble.gen_funcs
+    from libensemble.gen_classes import APOSMM
+    from libensemble.tests.regression_tests.support import six_hump_camel_minima as minima
+
+    libensemble.gen_funcs.rc.aposmm_optimizers = "scipy"
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    my_aposmm = APOSMM(
+        vocs,
+        max_active_runs=6,
+        initial_sample_size=20,
+        variables_mapping={"x": ["core", "edge"], "f": ["energy"]},
+        sample_points=np.round(minima, 1),
+        localopt_method="scipy_Nelder-Mead",
+        opt_return_codes=[0],
+        nu=1e-8,
+        mu=1e-8,
+        dist_to_bound_multiple=0.01,
+    )
+
+    init_pts = my_aposmm.suggest(20)
+    for pt in init_pts:
+        pt["energy"] = six_hump_camel_func(np.array([pt["core"], pt["edge"]]))
+    my_aposmm.ingest(init_pts)
+
+    total_evals = 0
+    seen_ids = {pt["_id"] for pt in init_pts}
+    detected_minima = []
+    evaluated = {}
+    replayed_stale_result = False
+    while total_evals < 600:
+        batch = my_aposmm.suggest(6)
+        updates = my_aposmm.suggest_updates()
+        detected_minima.extend(updates)
+        for child_idx in my_aposmm._ended_runs:
+            if replayed_stale_result:
+                break
+            stale_ids = [sid for sid in my_aposmm._run_order[child_idx] if sid in evaluated]
+            if stale_ids:
+                my_aposmm.ingest([evaluated[stale_ids[0]]])
+                replayed_stale_result = True
+        for point in batch:
+            if point["local_pt"]:
+                assert len(my_aposmm._sim_id_to_child_inds[point["_id"]]) == 1
+            evaluated[point["_id"]] = point
+
+        # No suggested point should already be marked local_min or duplicate an earlier _id
+        for pt in batch:
+            assert not pt["local_min"]
+            assert pt["_id"] not in seen_ids
+            seen_ids.add(pt["_id"])
+            pt["energy"] = six_hump_camel_func(np.array([pt["core"], pt["edge"]]))
+            total_evals += 1
+        # Split into two consecutive ingests before the next suggest
+        mid = len(batch) // 2
+        if mid > 0:
+            my_aposmm.ingest(batch[:mid])
+            my_aposmm.ingest(batch[mid:])
+        else:
+            my_aposmm.ingest(batch)
+
+    my_aposmm.finalize()
+    H, persis_info, _ = my_aposmm.export()
+    assert persis_info.get("run_order")
+    assert len(detected_minima) >= 1
+    assert replayed_stale_result
+    assert np.all(H["sim_ended"][list(seen_ids)])
+
+
+@pytest.mark.extra
+def test_aposmm_stop_after_k_minima():
+    """Verify stop_after_k_minima cleanly stops APOSMM and returns empty suggestions."""
+
+    from gest_api.vocs import VOCS
+
+    import libensemble.gen_funcs
+    from libensemble.gen_classes import APOSMM
+    from libensemble.tests.regression_tests.support import six_hump_camel_minima as minima
+
+    libensemble.gen_funcs.rc.aposmm_optimizers = "scipy"
+
+    vocs = VOCS(variables={"core": [-3, 3], "edge": [-2, 2]}, objectives={"energy": "MINIMIZE"})
+    my_aposmm = APOSMM(
+        vocs,
+        max_active_runs=6,
+        initial_sample_size=20,
+        variables_mapping={"x": ["core", "edge"], "f": ["energy"]},
+        sample_points=np.round(minima, 1),
+        localopt_method="scipy_Nelder-Mead",
+        opt_return_codes=[0],
+        nu=1e-8,
+        mu=1e-8,
+        dist_to_bound_multiple=0.01,
+        stop_after_k_minima=2,
+    )
+
+    init_pts = my_aposmm.suggest(20)
+    for pt in init_pts:
+        pt["energy"] = six_hump_camel_func(np.array([pt["core"], pt["edge"]]))
+    my_aposmm.ingest(init_pts)
+
+    stopped = False
+    for _ in range(300):
+        batch = my_aposmm.suggest(6)
+        if len(batch) == 0:
+            stopped = True
+            break
+        for pt in batch:
+            pt["energy"] = six_hump_camel_func(np.array([pt["core"], pt["edge"]]))
+        my_aposmm.ingest(batch)
+
+    assert stopped, "APOSMM did not stop after stop_after_k_minima was reached"
+    assert my_aposmm._stopped
+    for _ in range(2):
+        empty = my_aposmm.suggest_numpy(6)
+        assert len(empty) == 0
+        assert "sim_id" in empty.dtype.names
+        assert "x_on_cube" not in empty.dtype.names
+        assert my_aposmm.suggest(6) == []
+    my_aposmm.finalize()
+    H, _, _ = my_aposmm.export()
+    assert np.sum(H["local_min"]) >= 2
+
+
+@pytest.mark.extra
+def test_aposmm_genspecs_omits_mapped_internal_x():
+    """GenSpecs with VOCS and APOSMM should expose VOCS variables without a duplicate 'x' column."""
+
+    from gest_api.vocs import VOCS
+
+    import libensemble.gen_funcs
+    from libensemble.gen_classes import APOSMM
+    from libensemble.specs import GenSpecs
+
+    libensemble.gen_funcs.rc.aposmm_optimizers = "scipy"
+
+    vocs = VOCS(variables={"x0": [-3, 3], "x1": [-2, 2]}, objectives={"f": "MINIMIZE"})
+    aposmm = APOSMM(vocs, max_active_runs=4, initial_sample_size=10)
+    specs = GenSpecs(generator=aposmm, vocs=vocs)
+    out_names = {f[0] for f in specs.outputs}
+    assert {"x0", "x1", "sim_id", "local_min", "local_pt"}.issubset(out_names)
+    assert "x" not in out_names
+    assert "x_on_cube" not in out_names
 
 
 @pytest.mark.extra

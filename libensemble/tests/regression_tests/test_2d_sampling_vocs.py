@@ -51,6 +51,7 @@ if __name__ == "__main__":
         x0 = sampling.H["x0"]
         x1 = sampling.H["x1"]
         f = sampling.H["f"]
+        assert np.any(x0 != 0.0) and np.any(x1 != 0.0)
         assert np.all(np.isclose(f, np.sqrt(x0**2 + x1**2)))
         print("\nlibEnsemble has calculated the 2D vector norm of all points")
     sampling.save_output(__file__)

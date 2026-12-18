@@ -350,10 +350,26 @@ jobs:
           cache: true
           frozen: true
           environments: ${{ matrix.environment }}
-      - name: Install optional dependencies
-        if: matrix.environment == 'py312e'
-        run: pixi run -e py312e pip install gpcam==8.1.13
+      - name: Install MINQ
+        run: pixi run -e ${{ matrix.environment }} install/install_minq.sh
+      - name: Start Redis
+        if: runner.os == 'Linux'
+        run: |
+          docker run -d --name exhaustive-redis -p 6379:6379 redis:7
+          for attempt in {1..30}; do
+            if docker exec exhaustive-redis redis-cli ping | grep -q PONG; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs exhaustive-redis
+          exit 1
       - name: Run exhaustive suite
-        run: >-
-          pixi run -e ${{ matrix.environment }} ./libensemble/tests/run_tests.py
-          -e -${{ matrix.comms }} --no-coverage --durations 25
+        run: |
+          echo "Skipping gpCAM tests: gpCAM 8.1.13 requires incompatible NumPy and SciPy versions; coverage and slow jobs run them separately."
+          pixi run -e ${{ matrix.environment }} ./libensemble/tests/run_tests.py \
+            -e -${{ matrix.comms }} --no-coverage --durations 25 \
+            --exclude-match test_gpCAM.py --exclude-match test_asktell_gpCAM.py
+      - name: Stop Redis
+        if: always() && runner.os == 'Linux'
+        run: docker rm -f exhaustive-redis || true
