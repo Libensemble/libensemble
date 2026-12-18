@@ -329,7 +329,9 @@ class APOSMM(LibensembleGenerator):
         lb = self.gen_specs["user"]["lb"]
         ub = self.gen_specs["user"]["ub"]
         x_vals = np.asarray(results["x"], dtype=float)
-        if x_vals.ndim == 1 and len(lb) == 1:
+        if x_vals.ndim == 1:
+            if len(lb) != 1:
+                raise ValueError("Scalar 'x' is only valid for a one-dimensional APOSMM problem.")
             x_vals = x_vals[:, np.newaxis]
         x_on_cube = (x_vals - lb) / (ub - lb)
         if self.gen_specs["user"].get("periodic"):
@@ -353,8 +355,6 @@ class APOSMM(LibensembleGenerator):
     def _slot_in_data(self, results: npt.NDArray) -> None:
         """Slot ingested results into local_H during the initial sample phase."""
         n_new = len(results)
-        if n_new == 0:
-            return
 
         has_valid_sim_ids = (
             self._initial_sample_generated
@@ -397,7 +397,10 @@ class APOSMM(LibensembleGenerator):
                 if name == "sim_id":
                     continue
                 if name in self.local_H.dtype.names:
-                    self.local_H[name][start_idx : start_idx + n_new] = results[name]
+                    values = results[name]
+                    if name == "x" and values.ndim == 1 and self.local_H[name].ndim == 2:
+                        values = values[:, np.newaxis]
+                    self.local_H[name][start_idx : start_idx + n_new] = values
             self.local_H["sim_ended"][start_idx : start_idx + n_new] = True
 
         self._n_s = int(np.sum(self.local_H["sim_ended"] & ~self.local_H["local_pt"]))
@@ -481,10 +484,7 @@ class APOSMM(LibensembleGenerator):
                                 sid = int(self.local_H[-1]["sim_id"])
                                 self._run_order[child_idx].append(sid)
                                 self._run_pts[child_idx].append(x_new)
-                                if sid in self._sim_id_to_child_inds:
-                                    self._sim_id_to_child_inds[sid] += (child_idx,)
-                                else:
-                                    self._sim_id_to_child_inds[sid] = (child_idx,)
+                                self._sim_id_to_child_inds[sid] = (child_idx,)
 
         starting_inds = self._decide_where_to_start(
             self.local_H,
@@ -512,10 +512,7 @@ class APOSMM(LibensembleGenerator):
                 sid = int(self.local_H[-1]["sim_id"])
                 self._run_order[self._total_runs] = [ind, sid]
                 self._run_pts[self._total_runs] = [self.local_H[ind]["x_on_cube"], x_new]
-                if sid in self._sim_id_to_child_inds:
-                    self._sim_id_to_child_inds[sid] += (self._total_runs,)
-                else:
-                    self._sim_id_to_child_inds[sid] = (self._total_runs,)
+                self._sim_id_to_child_inds[sid] = (self._total_runs,)
                 self._total_runs += 1
 
         if self._first_pass:
