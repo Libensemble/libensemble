@@ -54,6 +54,8 @@ jobs:
   coverage:
     if: "! github.event.pull_request.draft"
     runs-on: ubuntu-latest
+    env:
+      REDIS_PORT: ${{ format('638{0}', matrix.shard) }}
     strategy:
       fail-fast: false
       matrix:
@@ -62,7 +64,7 @@ jobs:
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          - "${{ format('127.0.0.1:638{0}:6379', matrix.shard) }}"
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s

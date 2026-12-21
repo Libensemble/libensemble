@@ -17,6 +17,7 @@ The number of concurrent evaluations of the objective function will be 4-1=3.
 # TESTSUITE_EXTRA: true
 # TESTSUITE_FEATURES: external redis
 
+import os
 from pathlib import Path
 
 import numpy as np
@@ -34,7 +35,7 @@ def insert_proxy(H0):
 
     store = Store(
         "my-store",
-        RedisConnector(hostname="localhost", port=6379),
+        RedisConnector(hostname="localhost", port=int(os.environ.get("REDIS_PORT", "6379"))),
         register=True,
     )
 
