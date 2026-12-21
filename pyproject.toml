@@ -12,7 +12,7 @@ dependencies = ["numpy", "psutil", "pydantic", "gest-api"]
 
 description = "A Python toolkit for coordinating asynchronous and dynamic ensembles of calculations."
 name = "libensemble"
-requires-python = ">=3.12"
+requires-python = ">=3.13"
 license = { file = "LICENSE" }
 readme = "README.rst"
 
@@ -26,9 +26,9 @@ classifiers = [
   "Operating System :: Unix",
   "Operating System :: MacOS",
   "Programming Language :: Python :: 3",
-  "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Programming Language :: Python :: Implementation :: CPython",
   "Topic :: Scientific/Engineering",
   "Topic :: Software Development :: Libraries :: Python Modules",
@@ -61,20 +61,20 @@ libensemble = { path = ".", editable = true }
 [tool.pixi.environments]
 default = []
 basic = ["basic", "mpich"]
-extra = ["basic", "mpich", "extra"]
+extra = ["basic", "mpich", "extra", "octave"]
 docs = ["docs", "basic", "mpich"]
 
-dev = ["dev", "basic", "mpich", "extra", "docs"]
+dev = ["dev", "basic", "mpich", "extra", "octave", "docs"]
 
 # CI environments
-py312 = ["py312", "basic", "mpich"]
 py313 = ["py313", "basic", "mpich"]
 py314 = ["py314", "basic", "mpich"]
+py315 = ["py315", "basic", "mpich"]
 
-py312e = ["py312", "py312e", "basic", "mpich", "extra"]
-py313e = ["py313", "py313e", "basic", "mpich", "extra"]
-py314e = ["py314", "py314e", "basic", "mpich", "extra"]
-openmpi = ["py312", "basic", "openmpi"]
+py313e = ["py313", "py313e", "basic", "mpich", "extra", "octave", "gpcam"]
+py314e = ["py314", "py314e", "basic", "mpich", "extra", "octave"]
+py315e = ["py315", "py315e", "basic", "mpich", "extra"]
+openmpi = ["py313", "basic", "openmpi"]
 
 
 # Extra tools for dev environment
@@ -86,11 +86,11 @@ black = ">=25.12.0,<26"
 
 # Basic dependencies for basic CI
 [tool.pixi.feature.basic.dependencies]
-mypy = ">=1.19.1,<2"
 mpi4py = ">=4.1.1,<5"
 scipy = ">=1.15.2,<2"
 mpmath = "<=1.3.0"
 nlopt = ">=2.10.0,<3"
+python-dateutil = ">=2.9.0.post0,<3"
 
 [tool.pixi.feature.mpich.dependencies]
 mpi = "1.0.*"
@@ -104,6 +104,7 @@ openmpi = ">=5,<6"
 ibcdfo = { git = "https://github.com/POptUS/IBCDFO.git", rev = "538a7adf690dfd08b410a7567fa114c8fa9783f4", subdirectory = "ibcdfo_pypkg" }
 
 # "dev" dependencies needed for basic CI
+mypy = ">=1.19.1,<2"
 flake8 = ">=7.3.0,<8"
 coverage = ">=7.13.0,<8"
 pytest = ">=9.0.3, <10"
@@ -111,7 +112,6 @@ pytest = ">=9.0.3, <10"
 pytest-cov = ">=7.0.0,<8"
 pytest-timeout = ">=2.4.0,<3"
 mock = ">=5.2.0,<6"
-python-dateutil = ">=2.9.0.post0,<3"
 rich = ">=14.2.0,<15"
 matplotlib = ">=3.10.8,<4"
 
@@ -123,8 +123,7 @@ mumps-mpi = ">=5.8.1,<6"
 dfo-ls = ">=1.3.0,<2"
 petsc = "==3.24.2"
 petsc4py = "==3.24.2"
-pandas = "<3"
-numpy = "<2.4"
+pandas = ">=2.3,<4"
 proxystore = ">=0.7.1,<0.9"
 ax-platform = ">=1.2.4,<2"
 
@@ -156,25 +155,24 @@ cmd = "cd docs && make latexpdf"
 [tool.pixi.feature.extra.target.linux-64.dependencies]
 scikit-build = "*"
 packaging = "*"
-octave = ">=9.4.0,<11"
 pyzmq = ">=26.4.0,<28"
 
+[tool.pixi.feature.octave.target.linux-64.dependencies]
+octave = ">=9.4.0,<11"
+
 # Python versions
-[tool.pixi.feature.py312.dependencies]
-python = "3.12.*"
 [tool.pixi.feature.py313.dependencies]
 python = "3.13.*"
 [tool.pixi.feature.py314.dependencies]
 python = "3.14.*"
+[tool.pixi.feature.py315.dependencies]
+python = "3.15.*"
 
-[tool.pixi.feature.py312e.dependencies]
+[tool.pixi.feature.gpcam.pypi-dependencies]
+gpcam = "==8.5.0"
+
+[tool.pixi.feature.py313e.dependencies]
 globus-compute-sdk = ">=4.10.2,<5"
-
-[tool.pixi.feature.py312e.target.linux-64.dependencies]
-flux-core = ">=0.81.0,<0.82"
-
-[tool.pixi.feature.py312e.target.linux-64.pypi-dependencies]
-flux-python = ">=0.81.0, <0.82"
 
 [tool.pixi.feature.py313e.target.linux-64.dependencies]
 flux-core = ">=0.81.0,<0.82"
@@ -184,10 +182,12 @@ flux-python = ">=0.81.0, <0.82"
 
 [tool.pixi.feature.py314e]
 
+[tool.pixi.feature.py315e]
+
 
 # Dependencies for libEnsemble
 [tool.pixi.dependencies]
-python = ">=3.12,<3.15"
+python = ">=3.13,<3.16"
 pip = ">=25.2,<26"
 setuptools = ">=80.8.0,<81"
 numpy = ">=2.2.6,<3"

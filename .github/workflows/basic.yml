@@ -31,9 +31,9 @@ jobs:
           pixi-version: v0.69.0
           cache: true
           frozen: true
-          environments: py312
+          environments: py313
       - name: Run static analysis
-        run: pixi run -e py312 flake8 libensemble && pixi run -e py312 mypy
+        run: pixi run -e py313 flake8 libensemble && pixi run -e py313 mypy
 
   unit:
     if: "! github.event.pull_request.draft"
@@ -41,7 +41,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        environment: [py312, py313, py314]
+        environment: [py313, py314, py315]
     steps:
       - uses: actions/checkout@v7
         with:
@@ -71,12 +71,12 @@ jobs:
           pixi-version: v0.69.0
           cache: true
           frozen: true
-          environments: py312
+          environments: py313
       - name: Install MINQ
-        run: pixi run -e py312 ./install/install_minq.sh
+        run: pixi run -e py313 ./scripts/install_minq.sh
       - name: Run core tests
         run: >-
-          pixi run -e py312 ./libensemble/tests/run_tests.py -r -${{ matrix.comms }}
+          pixi run -e py313 ./libensemble/tests/run_tests.py -r -${{ matrix.comms }}
           -A "-W error" --no-coverage --fail-fast --durations 25
           --timings-json timings-${{ matrix.comms }}.json
       - name: Upload timings
@@ -99,17 +99,17 @@ jobs:
           pixi-version: v0.69.0
           cache: true
           frozen: true
-          environments: py312
+          environments: py313
       - name: Run local smoke tests
         run: >-
-          pixi run -e py312 ./libensemble/tests/run_tests.py -r -l
+          pixi run -e py313 ./libensemble/tests/run_tests.py -r -l
           --no-coverage --fail-fast --durations 20
           --match test_1d_super_simple.py
           --match test_persistent_uniform_sampling_async.py
           --match test_executor_simple.py
       - name: Run MPI smoke tests
         run: >-
-          pixi run -e py312 ./libensemble/tests/run_tests.py -r -m
+          pixi run -e py313 ./libensemble/tests/run_tests.py -r -m
           --no-coverage --fail-fast --durations 20
           --match test_1d_super_simple.py
           --match test_persistent_uniform_sampling_async.py

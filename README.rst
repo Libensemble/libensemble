@@ -14,7 +14,7 @@ libEnsemble drives simulations to solve design, decision, and inference problems
 on the world's leading supercomputers such as Frontier, Aurora, and Perlmutter.
 
 • **Dynamically Coordinated**: Plug in optimization, calibration, and UQ algorithms as *generators*.
-• **Optimizer swapping**: Run Xopt, Optimas, and APOSMM generators through the `gest-api`_ standard.
+• **Optimizer swapping**: Run `Xopt`_, `Optimas`_, and `APOSMM`_ generators through the `gest-api`_ standard.
 • **Dynamically-sized simulations**: Generators can give each simulation its own MPI ranks and GPUs, even fractions of a GPU.
 • **Automatic MPI and GPU launching**: libEnsemble builds compatible MPI runlines and GPU environments.
 • **Portable**: The same script runs on laptops, clusters, Frontier (AMD), Aurora (Intel), and Perlmutter (Nvidia).
@@ -73,13 +73,13 @@ Pick or supply a generator and simulator, and define your problem with VOCS:
         ensemble.run(sim_max=100)
         ensemble.save_output(__file__)
 
-Swap in APOSMM, or an Xopt or Optimas generator to turn this into an optimization.
+Swap in and configure an APOSMM, Xopt, or Optimas generator to turn this into an optimization.
 
 Simulations with Different Sizes on GPUs
 ========================================
 
 The generator picks a resolution for each simulation and requests GPUs to match.
-Coarse and fine runs share the allocation at the same time.
+Coarse and fine runs share the allocation concurrently.
 
 .. code-block:: python
 
@@ -252,12 +252,14 @@ Resources
 .. _GitHub: https://github.com/Libensemble/libensemble
 .. _libEnsemble Slack page: https://libensemble.slack.com
 .. _OPAL: https://opalx-project.github.io/
+.. _Optimas: https://github.com/optimas-org/optimas
 .. _PyPI: https://pypi.org
 .. _Quickstart: https://libensemble.readthedocs.io/en/main/introduction.html
 .. _ReadtheDocs: https://libensemble.readthedocs.io/en/latest/
 .. _regression tests: https://github.com/Libensemble/libensemble/tree/main/libensemble/tests/regression_tests
 .. _Surmise: https://surmise.readthedocs.io/en/latest/index.html
 .. _WarpX: https://warpx.readthedocs.io/en/latest/
+.. _Xopt: https://github.com/xopt-org/Xopt
 
 .. |Inline Example| image:: https://colab.research.google.com/assets/colab-badge.svg
   :target:  https://colab.research.google.com/github/Libensemble/libensemble/blob/develop/examples/readme_notebook.ipynb
