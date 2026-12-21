@@ -2,7 +2,7 @@
 
 |PyPI| |Conda| |Spack|
 
-|Tests| |Coverage| |Docs| |Style| |JOSS|
+|Tests| |Coverage| |Docs| |Style| |JOSS| |SPEC 0 — Minimum Supported Dependencies|
 
 .. after_badges_rst_tag
 
@@ -242,6 +242,10 @@ Resources
 .. |JOSS| image:: https://joss.theoj.org/papers/10.21105/joss.06031/status.svg
    :target: https://doi.org/10.21105/joss.06031
    :alt: JOSS Status
+.. |SPEC 0 — Minimum Supported Dependencies| image:: https://img.shields.io/badge/SPEC-0-green?labelColor=%23004811&color=%235CA038
+   :target: https://scientific-python.org/specs/spec-0000/
+
+
 
 .. _APOSMM: https://link.springer.com/article/10.1007/s12532-017-0131-4
 .. _Community Examples repository: https://github.com/Libensemble/libe-community-examples

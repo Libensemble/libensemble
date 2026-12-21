@@ -148,6 +148,10 @@ latexmk = ">=4.88,<5"
 fonts-conda-forge = ">=1,<2"
 imagemagick = ">=7.1.2_16,<8"
 
+[tool.pixi.feature.docs.target.osx-arm64.activation]
+# pyenchant's conda activation script incorrectly selects a Linux .so on macOS.
+scripts = ["docs/activate-pyenchant.sh"]
+
 [tool.pixi.tasks.build-pdf]
 cmd = "cd docs && make latexpdf"
 
@@ -207,7 +211,6 @@ gxx_linux-64 = ">=15.2.0,<16"
 [dependency-groups]
 extra = [
   "pyenchant>=3.2.2",
-  "enchant>=0.0.1,<0.0.2",
   "redis>=7.1.0,<9",
   "surmise>=0.3.0,<0.4",
   "optimas @ git+https://github.com/optimas-org/optimas",
@@ -215,11 +218,10 @@ extra = [
 dev = [
   "wat>=0.7.0,<0.8",
   "pyenchant",
-  "enchant>=0.0.1,<0.0.2",
   "flake8-modern-annotations>=1.6.0,<2",
   "flake8-type-checking>=3.0.0,<4",
 ]
-docs = ["pyenchant", "enchant>=0.0.1,<0.0.2", "sphinx-lfs-content>=1.1.10,<2"]
+docs = ["pyenchant", "sphinx-lfs-content>=1.1.10,<2"]
 
 # Note: For FluxExecutor (native Flux Python API), the flux-core Python bindings
 # are required. These are typically installed via:
