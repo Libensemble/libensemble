@@ -80,8 +80,6 @@ jobs:
           environments: py313e
       - name: Install MINQ
         run: pixi run -e py313e ./scripts/install_minq.sh
-      - name: Install gpCAM
-        run: pixi run -e py313e pip install gpcam==8.1.13
       - name: Run coverage suite (shard 0 - unit + regression slice)
         if: matrix.shard == 0
         run: >-
@@ -190,7 +188,6 @@ jobs:
       - name: Install external test dependencies
         run: |
           pixi run -e py313e scripts/install_minq.sh
-          pixi run -e py313e pip install gpcam==8.1.13
       - name: Run external integration shard
         run: >-
           timeout --signal=TERM --kill-after=30s 8m
@@ -219,8 +216,6 @@ jobs:
           cache: true
           frozen: true
           environments: py313e
-      - name: Install slow-test dependencies
-        run: pixi run -e py313e pip install gpcam==8.1.13
       - name: Run slow integration tests
         run: >-
           pixi run -e py313e ./libensemble/tests/run_tests.py -r -e -l
@@ -366,7 +361,7 @@ jobs:
           exit 1
       - name: Run exhaustive suite
         run: |
-          echo "Skipping gpCAM tests: gpCAM 8.1.13 requires incompatible NumPy and SciPy versions; coverage and slow jobs run them separately."
+          echo "Skipping gpCAM tests: coverage and slow jobs run them with the py313e gpCAM environment."
           extra_excludes=()
           if [ "${{ matrix.environment }}" = py315e ]; then
             extra_excludes+=(--exclude-match test_persistent_aposmm_external_localopt.py)

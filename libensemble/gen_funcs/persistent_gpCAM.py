@@ -50,7 +50,8 @@ def _compare_testpoints(my_gp, test_points, persis_info):
     """Compare model at test points"""
     if test_points is None:
         return
-    f_est = my_gp.posterior_mean(test_points["x"])["f(x)"]
+    prediction = my_gp.posterior_mean(test_points["x"])
+    f_est = prediction["m(x)"] if "m(x)" in prediction else prediction["f(x)"]
     mse = np.mean((f_est - test_points["f"]) ** 2)
     persis_info.setdefault("mean_squared_error", []).append(float(mse))
 

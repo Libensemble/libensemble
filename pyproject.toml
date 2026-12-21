@@ -71,7 +71,7 @@ py313 = ["py313", "basic", "mpich"]
 py314 = ["py314", "basic", "mpich"]
 py315 = ["py315", "basic", "mpich"]
 
-py313e = ["py313", "py313e", "basic", "mpich", "extra", "octave"]
+py313e = ["py313", "py313e", "basic", "mpich", "extra", "octave", "gpcam"]
 py314e = ["py314", "py314e", "basic", "mpich", "extra", "octave"]
 py315e = ["py315", "py315e", "basic", "mpich", "extra"]
 openmpi = ["py313", "basic", "openmpi"]
@@ -167,6 +167,9 @@ python = "3.13.*"
 python = "3.14.*"
 [tool.pixi.feature.py315.dependencies]
 python = "3.15.*"
+
+[tool.pixi.feature.gpcam.pypi-dependencies]
+gpcam = "==8.5.0"
 
 [tool.pixi.feature.py313e.dependencies]
 globus-compute-sdk = ">=4.10.2,<5"
