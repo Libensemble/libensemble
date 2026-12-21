@@ -8,7 +8,7 @@ authors = [
   { name = "John-Luke Navarro" },
 ]
 
-dependencies = ["numpy", "psutil", "pydantic", "gest-api"]
+dependencies = ["numpy>=2.3.0", "psutil", "pydantic>=2,<3", "gest-api"]
 
 description = "A Python toolkit for coordinating asynchronous and dynamic ensembles of calculations."
 name = "libensemble"
