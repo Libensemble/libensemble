@@ -6,7 +6,8 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
-from libensemble.tools.fields_keys import libE_fields, protected_libE_fields
+from libensemble.message_numbers import CACHE_RETRIEVE
+from libensemble.tools.fields_keys import globus_compute_fields, libE_fields, protected_libE_fields
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +55,8 @@ class History:
 
         # Combine all 'out' fields (if they exist) in sim_specs, gen_specs, alloc_specs
         specs = [sim_specs, gen_specs, alloc_specs]
-        specs_dtype_list = list(set(libE_fields + sum([k.get("out", []) for k in specs if k], [])))
+        status_fields = globus_compute_fields if sim_specs.get("globus_compute_endpoint") else []
+        specs_dtype_list = list(set(libE_fields + status_fields + sum([k.get("out", []) for k in specs if k], [])))
 
         if len(H0):
             # remove duplicate fields from specs dtype list if those already in H0 (H0 takes precedence)
@@ -124,18 +126,20 @@ class History:
         cache_name: str,
         cache_dir: str | Path,
         spec_hash: str | None = None,
+        min_runtime: float = 1.0,
     ) -> None:
         self.cache_dir = Path(cache_dir).expanduser()
         self.cache_dir.mkdir(parents=True, exist_ok=True)
         self.cache = self.cache_dir / Path(cache_name + ".npy")
         self.cache_meta = self.cache_dir / Path(cache_name + ".meta.json")
         self.spec_hash = spec_hash
+        self.cache_min_runtime = min_runtime
         self.use_cache = True
         self.cache_set = False
 
         # Precompute the sorted user-field names and their dtypes once, so
         # _shelf_longrunning_sims doesn't recompute them on every sim return.
-        libE_field_names = {k[0] for k in libE_fields}
+        libE_field_names = {k[0] for k in libE_fields + globus_compute_fields}
         self.cache_keys = sorted([n for n in self.H.dtype.names if n not in libE_field_names])
         self.cache_dtype = np.dtype(sorted([(n, self.H.dtype.fields[n][0]) for n in self.cache_keys]))
 
@@ -186,13 +190,13 @@ class History:
         self.H = H_new
 
     def _shelf_longrunning_sims(self, index):
-        """Cache any f values that ran for more than a second.
+        """Cache simulation values that exceeded the configured runtime threshold.
 
         Uses a bytes-keyed set for O(1) deduplication instead of np.unique on
         every insertion, and accumulates new entries in a plain Python list that
         is only materialised into a structured array at save_cache() time.
         """
-        if self.H[index]["sim_ended_time"] - self.H[index]["sim_started_time"] <= 1:
+        if self.H[index]["sim_ended_time"] - self.H[index]["sim_started_time"] <= self.cache_min_runtime:
             return
         entry = np.array([self.H[index][self.cache_keys]], dtype=self.cache_dtype)
         key = entry[0].tobytes()
@@ -306,7 +310,12 @@ class History:
         self.H["sim_ended_time"][new_inds] = t
         self.sim_ended_count += len(new_inds)
 
-        if self.use_cache:
+        if (
+            self.use_cache
+            and returned_H is not None
+            and D.get("calc_status") != CACHE_RETRIEVE
+            and D["libE_info"].get("cache_result", True)
+        ):
             for ind in new_inds:
                 self._shelf_longrunning_sims(ind)
 

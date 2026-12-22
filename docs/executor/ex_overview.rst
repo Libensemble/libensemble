@@ -162,8 +162,9 @@ Remote Execution with Globus Compute
 The :doc:`GlobusComputeExecutor<ex_globus_compute>` submits Python callables
 to remote `Globus Compute`_ endpoints instead of launching local subprocesses.
 It exposes the same ``submit()`` / ``poll()`` / ``kill()`` interface as other
-libEnsemble executors and can be retrieved from ``libE_info["executor"]``
-inside simulator functions.
+libEnsemble executors, but cancellation is best effort and does not stop
+accepted remote work. Pass the instance to ``Ensemble(executor=...)`` and
+retrieve it from ``libE_info["executor"]`` in the local simulator.
 
 See :ref:`Globus Compute - Remote User Functions<globus_compute_ref>` for an
 overview of all Globus Compute integration modes and the

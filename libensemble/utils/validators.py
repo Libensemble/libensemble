@@ -7,7 +7,7 @@ from pathlib import Path
 import numpy as np
 
 from libensemble.resources.platforms import Platform
-from libensemble.tools.fields_keys import libE_fields
+from libensemble.tools.fields_keys import globus_compute_fields, libE_fields
 from libensemble.utils.misc import specs_checker_getattr as scg
 from libensemble.utils.misc import specs_checker_setattr as scs
 
@@ -152,7 +152,8 @@ def check_H0(values):
     if scg(values, "H0").size > 0:
         H0 = scg(values, "H0")
         specs = [scg(values, "sim_specs"), scg(values, "gen_specs")]
-        specs_dtype_list = list(set(libE_fields + sum([k.outputs or [] for k in specs if k], [])))
+        status_fields = globus_compute_fields if specs[0].globus_compute_endpoint else []
+        specs_dtype_list = list(set(libE_fields + status_fields + sum([k.outputs or [] for k in specs if k], [])))
         specs_dtype_fields = [i[0] for i in specs_dtype_list]
         specs_inputs_list = list(set(sum([k.inputs + k.persis_in or [] for k in specs if k], [])))
         Dummy_H = np.zeros(1 + len(H0), dtype=specs_dtype_list)

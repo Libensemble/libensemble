@@ -55,9 +55,9 @@ class Ensemble:
             from libensemble.sim_funcs.simple_sim import norm_eval
             from libensemble.specs import GenSpecs, SimSpecs
 
-            sampling = Ensemble(parse_args=True)
+            ensemble = Ensemble(parse_args=True)
 
-            sampling.sim_specs = SimSpecs(
+            ensemble.sim_specs = SimSpecs(
                 sim_f=norm_eval,
                 inputs=["x"],
                 outputs=[("f", float)],
@@ -70,14 +70,14 @@ class Ensemble:
 
             generator = UniformSample(vocs=vocs)
 
-            sampling.gen_specs = GenSpecs(
+            ensemble.gen_specs = GenSpecs(
                 generator=generator,
                 batch_size=50,
             )
 
             if __name__ == "__main__":
-                sampling.run(sim_max=100)
-                sampling.save_output(__file__)
+                ensemble.run(sim_max=100)
+                ensemble.save_output(__file__)
 
     Configure by:
 
@@ -96,7 +96,7 @@ class Ensemble:
                 outputs=[("y", float)],
             )
 
-            experiment = Ensemble(sim_specs=sim_specs)
+            ensemble = Ensemble(sim_specs=sim_specs)
 
     .. dropdown:: Option 2: Assigning parameters to an instance
 
@@ -113,8 +113,8 @@ class Ensemble:
                 outputs=[("y", float)],
             )
 
-            experiment = Ensemble()
-            experiment.sim_specs = sim_specs
+            ensemble = Ensemble()
+            ensemble.sim_specs = sim_specs
 
 
     Parameters
@@ -200,19 +200,28 @@ class Ensemble:
         if self._libE_specs:
             self._known_comms = getattr(self._libE_specs, "comms", "")
 
-        if self._known_comms == "local":
+        if self._gc_only:
+            self.is_manager = True
+        elif self._known_comms == "local":
             self.is_manager = True
             if not self.nworkers:
                 raise ValueError("nworkers must be specified if comms is 'local'")
 
-        elif self._known_comms == "mpi" and not parse_args:
+        elif self._known_comms == "mpi" and not parse_args and self._libE_specs:
             # Set internal _nworkers - not libE_specs (avoid "nworkers will be ignored" warning)
-            if self._libE_specs:
-                self._nworkers, self.is_manager = mpi_init(getattr(self._libE_specs, "mpi_comm", None))
+            self._nworkers, self.is_manager = mpi_init(getattr(self._libE_specs, "mpi_comm", None))
+
+    @property
+    def _gc_only(self) -> bool:
+        return bool(getattr(self.sim_specs, "globus_compute_endpoint", None))
 
     def _parse_args(self) -> tuple[int, bool, LibeSpecs]:
         # Set internal _nworkers - not libE_specs (avoid "nworkers will be ignored" warning)
-        self._nworkers, self.is_manager, libE_specs_parsed, self.extra_args = parse_args_f()
+        if self._gc_only:
+            parsed = parse_args_f(globus_compute=True, nworkers=self._libE_specs.nworkers)
+        else:
+            parsed = parse_args_f()
+        self._nworkers, self.is_manager, libE_specs_parsed, self.extra_args = parsed
 
         if not self._libE_specs:
             self._libE_specs = LibeSpecs(**libE_specs_parsed)
@@ -245,7 +254,7 @@ class Ensemble:
         -------
         .. code-block:: python
 
-            ok, issues = sampling.ready()
+            ok, issues = ensemble.ready()
             if not ok:
                 for issue in issues:
                     print(f"  - {issue}")
@@ -273,12 +282,11 @@ class Ensemble:
 
         # --- workers: must be determinable ---
         comms = getattr(self._libE_specs, "comms", "mpi")
-        if comms in ("local", "threads"):
-            if not self.nworkers:
-                issues.append(
-                    f"libE_specs.comms is '{comms}' but 'nworkers' is not set. "
-                    "Set 'libE_specs.nworkers' or pass '--nworkers N' on the command line."
-                )
+        if not self._gc_only and comms in ("local", "threads") and not self.nworkers:
+            issues.append(
+                f"libE_specs.comms is '{comms}' but 'nworkers' is not set. "
+                "Set 'libE_specs.nworkers' or pass '--nworkers N' on the command line."
+            )
         # For 'mpi', worker count is derived from the MPI communicator at runtime; no check needed here.
 
         # --- cross-spec field consistency (classic interface only) ---
@@ -392,15 +400,15 @@ class Ensemble:
             Pass exit-criteria kwargs to run a subset of an ensemble at a time.
             The ensemble history (``H0``) is automatically chained across calls::
 
-                sampling = Ensemble(...)
-                sampling.sim_specs = SimSpecs(...)
-                sampling.gen_specs = GenSpecs(...)
+                ensemble = Ensemble(...)
+                ensemble.sim_specs = SimSpecs(...)
+                ensemble.gen_specs = GenSpecs(...)
 
                 # Run in three substeps
-                sampling.run(sim_max=30)
+                ensemble.run(sim_max=30)
                 # ... adjust generator hyperparameters ...
-                sampling.run(sim_max=30)
-                sampling.run(sim_max=40)
+                ensemble.run(sim_max=30)
+                ensemble.run(sim_max=40)
 
             From the second call onward, ``libE_specs.final_gen_send`` and
             ``libE_specs.reuse_output_dir`` are automatically set to ``True``
@@ -478,6 +486,8 @@ class Ensemble:
 
     @property
     def nworkers(self):
+        if self._gc_only:
+            return self._libE_specs.nworkers or 1
         return self._nworkers or self._libE_specs.nworkers
 
     @nworkers.setter

@@ -115,9 +115,10 @@ class SimSpecs(BaseModel):
 
     globus_compute_endpoint: str | None = ""
     """
-    A Globus Compute (https://www.globus.org/compute) ID corresponding to an active endpoint on a remote system.
-    libEnsemble's workers will submit simulator function instances to this endpoint instead of
-    calling them locally.
+    ID of an active Globus Compute endpoint. When set, the manager submits non-persistent
+    simulations directly to the endpoint, with no local simulation workers or local resource
+    manager. The generator stays local. Requires ``globus-compute-sdk``.
+    See :ref:`gc_only_mode`.
     """
 
     threaded: bool | None = False
@@ -473,7 +474,9 @@ class LibeSpecs(BaseModel):
     """
 
     nworkers: int | None = 0
-    """ Number of worker processes in ``"local"`` or ``"threads"``."""
+    """Number of workers in ``"local"`` or ``"threads"`` mode. In :ref:`gc_only_mode`,
+    this limits outstanding remote tasks instead.
+    """
 
     gen_on_worker: bool = False
     """ Instructs libEnsemble to run generator functions on a worker rank.
@@ -532,7 +535,10 @@ class LibeSpecs(BaseModel):
     """ Prefix for ``H`` filename."""
 
     worker_timeout: int | None = 1
-    """ On libEnsemble shutdown, number of seconds after which workers considered timed out, then terminated. """
+    """Worker shutdown timeout in seconds. In :ref:`gc_only_mode`, this controls how long
+    the manager waits for remote results during shutdown. ``None`` removes this
+    limit; ``wallclock_max`` still applies. Remote execution may continue after timeout.
+    """
 
     kill_canceled_sims: bool | None = False
     """
@@ -621,7 +627,7 @@ class LibeSpecs(BaseModel):
 
     cache_long_sims: bool | None = False
     """
-    Cache simulation results with runtimes >1s to disk. Subsequent runs with an
+    Cache simulation results that exceed ``cache_min_runtime`` to disk. Subsequent runs with an
     identical configuration (specs, callable code and state, VOCS, H0) will access this cache.
 
     Upon the generator creating points already in the cache, those points will be skipped from
@@ -630,6 +636,12 @@ class LibeSpecs(BaseModel):
 
     The cache is saved in ``cache_dir``.  When ``cache_name`` is ``None``, the filename is
     automatically derived from a SHA-256 hash of the full ensemble configuration.
+    """
+
+    cache_min_runtime: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Only add results whose elapsed time strictly exceeds this many seconds.
+    In Globus Compute mode, this includes queueing and result transfer time.
+    Changing this threshold does not invalidate existing cache entries.
     """
 
     cache_tolerances: dict[str, float] = Field(default_factory=dict)

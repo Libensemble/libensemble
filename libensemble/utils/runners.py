@@ -128,7 +128,8 @@ class StandardGenRunner(Runner):
 
     def _start_generator_loop(self, tag, Work, H_in):
         """Start the generator loop after choosing best way of giving initial results to gen"""
-        self._convert_initial_ingest(H_in)
+        if H_in is not None:
+            self._convert_initial_ingest(H_in)
         return self._loop_over_gen(tag, Work, H_in)
 
     def _create_initial_sample(self, sample_method, num_points):
@@ -180,7 +181,8 @@ class StandardGenRunner(Runner):
                 mapping=getattr(self.gen, "variables_mapping", {}),
             )
             tag, Work, H_in = self.ps.send_recv(H_sample)
-            self._convert_initial_ingest(H_in)
+            if H_in is not None:
+                self._convert_initial_ingest(H_in)
             # Generator now has evaluated data — enter the normal loop
             final_H_out = self._loop_over_gen(tag, Work, H_in)
         else:

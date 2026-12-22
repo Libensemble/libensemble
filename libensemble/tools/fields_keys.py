@@ -20,6 +20,9 @@ libE_fields = [
 # end_libE_fields_rst_tag
 
 
+globus_compute_fields = [("sim_status", object)]
+
+
 protected_libE_fields = [
     "gen_worker",
     "gen_started_time",

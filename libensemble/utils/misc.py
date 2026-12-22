@@ -150,7 +150,7 @@ def compute_config_hash(
     spec_dicts["exit"] = _dump_or_empty(exit_criteria, by_alias=True, exclude_none=True)
 
     libE_dict = _dump_or_empty(libE_specs, by_alias=True, exclude_none=True, exclude_defaults=True)
-    for key in ("cache_long_sims", "cache_dir", "cache_name", "cache_tolerances"):
+    for key in ("cache_long_sims", "cache_dir", "cache_name", "cache_tolerances", "cache_min_runtime"):
         libE_dict.pop(key, None)
     spec_dicts["libE"] = libE_dict
 

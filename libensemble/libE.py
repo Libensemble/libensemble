@@ -133,6 +133,7 @@ from libensemble.resources.resources import Resources
 from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs, _EnsembleSpecs
 from libensemble.tools.alloc_support import AllocSupport
 from libensemble.tools.tools import _USER_SIM_ID_WARNING
+from libensemble.utils.globus_compute import GCSession
 from libensemble.utils.misc import compute_config_hash, specs_dump
 from libensemble.version import __version__
 from libensemble.worker import worker_main
@@ -273,7 +274,13 @@ def libE(
     libE_funcs = {"mpi": libE_mpi, "local": libE_local, "threads": libE_local}
 
     if sim_specs.get("globus_compute_endpoint"):
+        GCSession.require_sdk()
+        if (libE_specs.get("nworkers") or 0) < 0:
+            raise ValueError("nworkers must be nonnegative in Globus Compute mode")
         libE_specs["_gc_only"] = True
+        libE_specs["nworkers"] = libE_specs.get("nworkers") or 1
+        libE_specs["gen_workers"] = []
+        libE_specs["num_resource_sets"] = 0
         if libE_specs.get("gen_on_worker"):
             logger.info("GC-only mode: gen_on_worker is ignored (generator runs on manager)")
             libE_specs["gen_on_worker"] = False
@@ -520,7 +527,9 @@ def libE_local(sim_specs, gen_specs, exit_criteria, persis_info, alloc_specs, li
     hist = History(alloc_specs, sim_specs, gen_specs, exit_criteria, H0)
 
     # Launch worker team and set up logger
-    wcomms = start_proc_team(libE_specs["nworkers"], sim_specs, gen_specs, libE_specs)
+    wcomms = (
+        [] if libE_specs.get("_gc_only") else start_proc_team(libE_specs["nworkers"], sim_specs, gen_specs, libE_specs)
+    )
 
     # Set manager resources after the forkpoint.
     # if libE_specs["gen_on_worker"] == True, -n reflects the exact number of workers

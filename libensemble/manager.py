@@ -35,7 +35,9 @@ from libensemble.message_numbers import (
     PERSIS_STOP,
     STOP_TAG,
     TASK_FAILED,
+    TASK_FAILED_TO_START,
     WORKER_DONE,
+    WORKER_KILL_ON_TIMEOUT,
     calc_status_strings,
     calc_type_strings,
 )
@@ -182,7 +184,7 @@ class Manager:
         }
         local_worker_comm = QCommThread(
             worker_main,
-            len(self.wcomms),
+            libE_specs["nworkers"] if libE_specs.get("_gc_only") else len(self.wcomms),
             sim_specs,
             gen_specs,
             libE_specs,
@@ -232,13 +234,16 @@ class Manager:
                 self.libE_specs.get("cache_name"),
                 self.libE_specs.get("cache_dir"),
                 spec_hash=self.libE_specs.get("_spec_hash"),
+                min_runtime=self.libE_specs.get("cache_min_runtime", 1.0),
             )
         self.from_cache: Any = None
         self.cache_hit = False
 
         dyn_keys = ("resource_sets", "num_procs", "num_gpus")
         dyn_keys_in_H = any(k in self.hist.H.dtype.names for k in dyn_keys)
-        self.use_resource_sets = dyn_keys_in_H or self.libE_specs.get("num_resource_sets")
+        self.use_resource_sets = not libE_specs.get("_gc_only") and (
+            dyn_keys_in_H or self.libE_specs.get("num_resource_sets")
+        )
         self.gen_num_procs = libE_specs.get("gen_num_procs", 0)
         self.gen_num_gpus = libE_specs.get("gen_num_gpus", 0)
 
@@ -248,6 +253,9 @@ class Manager:
             (1, "gen_max", self.term_test_gen_max),
             (1, "stop_val", self.term_test_stop_val),
         ]
+
+        if libE_specs.get("_gc_only"):
+            self._init_gc()
 
         gen_on_worker = self.libE_specs.get("gen_on_worker", False)
         len_W = len(self.wcomms) + 1 - gen_on_worker  # if gen_on_worker, len_W = len(self.wcomms)
@@ -262,7 +270,7 @@ class Manager:
             self.wcomms = [local_worker_comm] + self.wcomms
 
         if libE_specs.get("_gc_only"):
-            n_virtual = libE_specs.get("nworkers", 1) or 1
+            n_virtual = libE_specs["nworkers"]
             virtual_W = np.zeros(n_virtual, dtype=Manager.worker_dtype)
             start_id = len(self.W)
             virtual_W["worker_id"] = np.arange(start_id, start_id + n_virtual)
@@ -331,7 +339,10 @@ class Manager:
         """Checks against stop value criterion"""
         key, val = stop_val
         H = self.hist.H
-        return np.any(filter_nans(H[key][H["sim_ended"]]) <= val)
+        ended = H["sim_ended"]
+        if self.libE_specs.get("_gc_only"):
+            ended = ended & ~np.isin(H["sim_status"], (TASK_FAILED, TASK_FAILED_TO_START, MAN_SIGNAL_KILL))
+        return np.any(filter_nans(H[key][ended]) <= val)
 
     def term_test(self, logged: bool = True) -> bool | int:
         """Checks termination criteria"""
@@ -348,7 +359,8 @@ class Manager:
     def _kill_workers(self) -> None:
         """Kills the workers"""
         for w in self.W["worker_id"]:
-            self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_FINISH)
+            if self.wcomms[w] is not None:
+                self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_FINISH)
 
     def _clean_up_thread(self) -> None:
         if 0 in self.W["worker_id"]:
@@ -777,7 +789,13 @@ class Manager:
     def _kill_cancelled_sims(self) -> None:
         """Send kill signals to any sims marked as cancel_requested"""
 
-        if self.kill_canceled_sims:
+        if self.kill_canceled_sims and self.libE_specs.get("_gc_only"):
+            H = self.hist.H
+            for future, (rows, _, _) in self._gc_futures.items():
+                if not future.done() and np.all(H["cancel_requested"][rows] & ~H["kill_sent"][rows]):
+                    H["kill_sent"][rows] = True
+                    GCSession.cancel(future)
+        elif self.kill_canceled_sims:
             inds_to_check = np.arange(self.hist.last_ended + 1, self.hist.last_started + 1)
 
             kill_sim = (
@@ -794,17 +812,9 @@ class Manager:
                 kill_ids = self.hist.H["sim_id"][kill_sim_rows]
                 kill_on_workers = self.hist.H["sim_worker"][kill_sim_rows]
 
-                if self.libE_specs.get("_gc_only"):
-                    sim_ids_to_kill = set(kill_ids)
-                    for future, (sim_id, w) in list(self._gc_futures.items()):
-                        if sim_id in sim_ids_to_kill:
-                            future.cancel()
-                            del self._gc_futures[future]
-                            self.hist.H["kill_sent"][kill_ids] = True
-                else:
-                    for w in kill_on_workers:
-                        self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_KILL)
-                        self.hist.H["kill_sent"][kill_ids] = True
+                for w in kill_on_workers:
+                    self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_KILL)
+                    self.hist.H["kill_sent"][kill_ids] = True
 
     # --- Handle termination
 
@@ -817,7 +827,24 @@ class Manager:
         data) and a kill signal is sent.
         """
 
-        # Send a handshake signal to each persistent worker.
+        self._stop_persistent_workers(persis_info)
+
+        exit_flag = 0
+        while (any(self.W["active"]) or any(self.W["persis_state"])) and exit_flag == 0:
+            persis_info = self._receive_from_workers_or_cache(persis_info)
+            if self.term_test(logged=False) == 2:
+                if not any(self.W["persis_state"]):
+                    if any(self.W["active"]):
+                        logger.manager_warning(_WALLCLOCK_MSG_ACTIVE)  # type: ignore
+                    else:
+                        logger.manager_warning(_WALLCLOCK_MSG_ALL_RETURNED)  # type: ignore
+                    exit_flag = 2
+            if self.WorkerExc:
+                exit_flag = 1
+
+        return self._finish_shutdown(persis_info, exit_flag)
+
+    def _stop_persistent_workers(self, persis_info: dict) -> None:
         if any(self.W["persis_state"]):
             for w in self.W["worker_id"][self.W["persis_state"] > 0]:
                 logger.debug(f"Manager sending PERSIS_STOP to worker {w}")
@@ -839,20 +866,7 @@ class Manager:
                     self.W[w]["active"] = self.W[w]["persis_state"]
                 self.persis_pending.append(w)
 
-        exit_flag = 0
-        while (any(self.W["active"]) or any(self.W["persis_state"])) and exit_flag == 0:
-            persis_info = self._receive_from_workers_or_cache(persis_info)
-            if self.term_test(logged=False) == 2:
-                # Elapsed Wallclock has expired
-                if not any(self.W["persis_state"]):
-                    if any(self.W["active"]):
-                        logger.manager_warning(_WALLCLOCK_MSG_ACTIVE)  # type: ignore
-                    else:
-                        logger.manager_warning(_WALLCLOCK_MSG_ALL_RETURNED)  # type: ignore
-                    exit_flag = 2
-            if self.WorkerExc:
-                exit_flag = 1
-
+    def _finish_shutdown(self, persis_info: dict, exit_flag: int) -> tuple[dict, int, int]:
         self._init_every_k_save(complete=self.libE_specs["save_H_on_completion"])
         self._kill_workers()
         self._clean_up_thread()
@@ -925,178 +939,213 @@ class Manager:
         return output
 
     def _init_gc(self) -> None:
-        endpoint = self.sim_specs.get("globus_compute_endpoint", "")
-        if not endpoint:
-            raise ValueError("_gc_only mode requires globus_compute_endpoint in sim_specs")
+        sim_f = self.sim_specs["sim_f"]
+        self._gc_nparams = len(inspect.signature(sim_f).parameters)
+        self._gc_executor, self._gc_fid = GCSession.get_or_create(self.sim_specs["globus_compute_endpoint"], sim_f)
+        self._gc_futures: dict[concurrent.futures.Future, tuple[npt.NDArray, int, dict]] = {}
+        self._gc_failed = False
 
-        self._gc_executor, self._gc_fid = GCSession.get_or_create(endpoint, self.sim_specs["sim_f"])
-        self._gc_futures: dict[concurrent.futures.Future, tuple[int, int]] = {}
-        self._gc_nparams = len(inspect.signature(self.sim_specs["sim_f"]).parameters)
+    def _gc_cached_batch(self, rows: npt.NDArray, dtype: np.dtype) -> npt.NDArray | None:
+        if not self.hist.cache_set or not dtype.names:
+            return None
 
-    def _gc_submit(self, Work: dict, w: int) -> None:
-        sim_ids = Work["libE_info"]["H_rows"]
-        H_fields = Work["H_fields"]
+        cache = self.hist.get_shelved_sims()
+        output_fields = [name for name, *_ in self.sim_specs["out"]]
+        if not output_fields or not set((*dtype.names, *output_fields)).issubset(cache.dtype.names):
+            return None
 
-        for sim_id in sim_ids:
-            calc_in = np.empty(1, dtype=[(name, self.hist.H.dtype.fields[name][0]) for name in H_fields])
-            for name in H_fields:
-                calc_in[name] = self.hist.H[name][sim_id]
+        matches = []
+        for row in rows:
+            match = self._find_cache_match(row, cache, dtype)
+            if match < 0:
+                return None
+            matches.append(match)
+        return cache[output_fields][matches]
 
-            p_info = Work.get("persis_info", {})
+    def _gc_submit(self, work: dict, w: int, persis_info: dict) -> None:
+        info = work["libE_info"]
+        if w == 0 or info.get("persistent") or info.get("active_recv"):
+            raise ValueError("Globus Compute requires non-persistent simulations on virtual workers")
 
-            libE_info = dict(Work["libE_info"])
-            libE_info["comm"] = None
-            libE_info.pop("executor", None)
+        rows = np.atleast_1d(np.asarray(info["H_rows"], dtype=int))
+        if not len(rows):
+            raise ValueError("Globus Compute simulation work orders must contain history rows")
+        if "sim_max" in self.exit_criteria:
+            remaining = self.exit_criteria["sim_max"] + self.hist.sim_started_offset - self.hist.sim_started_count
+            rows = rows[:remaining]
 
-            args = [calc_in, p_info, self.sim_specs, libE_info][: self._gc_nparams]
-            future = self._gc_executor.submit_to_registered_function(self._gc_fid, args)
-            self._gc_futures[future] = (sim_id, w)
+        calc_in = repack_fields(self.hist.H[work["H_fields"]][rows]) if work["H_fields"] else np.empty(len(rows), [])
+        libE_info = dict(info, H_rows=rows, comm=None, workerID=w)
+        libE_info.pop("executor", None)
+        p_info = work.get("persis_info") or {}
+        args = (calc_in, p_info, self.sim_specs, libE_info)[: self._gc_nparams]
+        self._update_state_on_alloc({**work, "libE_info": libE_info}, w)
+        cached = self._gc_cached_batch(rows, calc_in.dtype)
+        if cached is not None:
+            logger.debug("Globus Compute cache hit for history rows %s", rows)
+            self._gc_record_result(persis_info, rows, w, cached, {}, CACHE_RETRIEVE)
+            return
+        try:
+            future = self._gc_executor.submit_to_registered_function(self._gc_fid, args=args)
+        except Exception as exc:
+            self._gc_record_failure(persis_info, rows, w, exc)
+        else:
+            self._gc_futures[future] = (rows, w, p_info)
 
     @staticmethod
-    def _normalize_gc_result(result):
+    def _normalize_gc_result(result, p_info):
         if isinstance(result, (tuple, list)):
-            if len(result) >= 3:
-                return result[0], result[1], result[2]
+            if len(result) == 3:
+                return tuple(result)
             if len(result) == 2:
-                if isinstance(result[1], (int, str)):
-                    return result[0], {}, result[1]
+                if isinstance(result[1], (int, str, np.integer)):
+                    return result[0], p_info, result[1]
                 return result[0], result[1], WORKER_DONE
-            return result[0], {}, WORKER_DONE
-        return result, {}, WORKER_DONE
+            if len(result) == 1:
+                return result[0], p_info, WORKER_DONE
+            raise ValueError("Expected a simulation result or a tuple of up to three items")
+        return result, p_info, WORKER_DONE
 
-    def _gather_gc_results(self, persis_info: dict) -> dict:
-        time.sleep(0.0001)
+    def _gc_record_result(self, persis_info, rows, w, out, p_info, status):
+        self.hist.H["sim_status"][rows] = status
+        if status in (TASK_FAILED, TASK_FAILED_TO_START):
+            self._gc_failed = True
+            out = None
+        self._update_state_on_worker_msg(
+            persis_info,
+            {
+                "calc_type": EVAL_SIM_TAG,
+                "calc_status": status,
+                "calc_out": out,
+                "libE_info": {
+                    "H_rows": rows,
+                    "cache_result": status == WORKER_DONE
+                    and bool(self.sim_specs["out"])
+                    and out is not None
+                    and all(name in out.dtype.names for name, *_ in self.sim_specs["out"]),
+                },
+                "persis_info": p_info,
+            },
+            w,
+        )
 
-        new_stuff = True
-        while new_stuff:
-            new_stuff = False
-            for w in self.W["worker_id"]:
-                if self.wcomms[w] is not None and self.wcomms[w].mail_flag():
-                    new_stuff = True
-                    self._handle_msg_from_worker(persis_info, w)
+    def _gc_record_failure(self, persis_info, rows, w, exc):
+        logger.error("Globus Compute task failed for history rows %s: %s", rows, exc)
+        self._gc_record_result(persis_info, rows, w, None, {}, TASK_FAILED)
 
-        done = [f for f in self._gc_futures if f.done()]
-        for future in done:
-            sim_id, w = self._gc_futures.pop(future)
+    def _gc_collect_futures(self, persis_info):
+        for future in [f for f in self._gc_futures if f.done()]:
+            rows, w, p_info = self._gc_futures.pop(future)
+            if future.cancelled():
+                status = MAN_SIGNAL_KILL if self.hist.H["kill_sent"][rows].all() else TASK_FAILED
+                self._gc_record_result(persis_info, rows, w, None, {}, status)
+                continue
             try:
-                out, p_info, calc_status = self._normalize_gc_result(future.result())
-                D_recv = {
-                    "calc_type": EVAL_SIM_TAG,
-                    "calc_status": calc_status,
-                    "calc_out": out,
-                    "libE_info": {"keep_state": False, "H_rows": [sim_id]},
-                    "persis_info": p_info or {},
-                }
-            except Exception as e:
-                logger.error(f"GC task failed for sim_id {sim_id}: {e}")
-                D_recv = {
-                    "calc_type": EVAL_SIM_TAG,
-                    "calc_status": TASK_FAILED,
-                    "calc_out": None,
-                    "libE_info": {"keep_state": False, "H_rows": [sim_id]},
-                    "persis_info": {},
-                }
-            self._update_state_on_worker_msg(persis_info, D_recv, w)
-
-        self._init_every_k_save()
-        return persis_info
-
-    def _gc_cancel_futures(self) -> None:
-        for future in list(self._gc_futures.keys()):
-            future.cancel()
-        self._gc_futures.clear()
+                out, p_info, status = self._normalize_gc_result(future.result(), p_info)
+                if out is not None and (
+                    not isinstance(out, np.ndarray) or out.dtype.names is None or out.shape != rows.shape
+                ):
+                    raise ValueError("Expected one structured-array result row per input row")
+                if p_info is not None and not isinstance(p_info, dict):
+                    raise TypeError("Expected simulator persis_info to be a dictionary or None")
+                if not isinstance(status, (int, str, np.integer)) or status in (
+                    FINISHED_PERSISTENT_GEN_TAG,
+                    FINISHED_PERSISTENT_SIM_TAG,
+                ):
+                    raise ValueError("Invalid status from a non-persistent Globus Compute simulator")
+            except Exception as exc:
+                self._gc_record_failure(persis_info, rows, w, exc)
+            else:
+                self._gc_record_result(persis_info, rows, w, out, p_info, status)
 
     def _run_gc_only(self, persis_info: dict) -> tuple[dict, int, int]:
-        self._init_gc()
+        aborting = True
         try:
             while not self.term_test():
                 self._kill_cancelled_sims()
-                persis_info = self._gather_gc_results(persis_info)
-                Work, persis_info, flag = self._alloc_work(self.hist.trim_H(), persis_info)
+                self._gc_collect_futures(persis_info)
+                while self.wcomms[0].mail_flag():
+                    self._handle_msg_from_worker(persis_info, 0)
+                self._init_every_k_save()
+
+                if self.term_test():
+                    break
+                work, persis_info, flag = self._alloc_work(self.hist.trim_H(), persis_info)
                 if flag:
                     break
 
-                for w in Work:
+                for w, order in work.items():
                     if self._sim_max_given():
                         break
-                    self._check_work_order(Work[w], w)
-                    if Work[w]["tag"] == EVAL_GEN_TAG:
-                        self._send_work_order(Work[w], w)
+                    self._check_work_order(order, w)
+                    if order["tag"] == EVAL_GEN_TAG:
+                        if w != 0:
+                            raise ValueError("Globus Compute generators must run on worker 0")
+                        self._send_work_order(order, w)
+                        self._update_state_on_alloc(order, w)
+                    elif order["tag"] == EVAL_SIM_TAG:
+                        self._gc_submit(order, w, persis_info)
                     else:
-                        self._gc_submit(Work[w], w)
-                    self._update_state_on_alloc(Work[w], w)
+                        raise ValueError(f"Unsupported Globus Compute work order tag: {order['tag']}")
 
-                assert self.term_test() or any(
-                    self.W["active"] != 0
-                ), "alloc_f did not return any work, although all workers are idle."
-        except WorkerException as e:
-            report_worker_exc(e)
-            raise LoggedException(e.args[0], e.args[1]) from None
-        except Exception as e:
-            logger.error(traceback.format_exc())
-            raise LoggedException(e.args) from None
+                if not (work or self.term_test(logged=False) or self.W["active"].any()):
+                    raise AssertionError("alloc_f did not return any work, although all workers are idle.")
+                time.sleep(0.001)
+            aborting = False
+        except WorkerException as exc:
+            report_worker_exc(exc)
+            raise LoggedException(exc.args[0], exc.args[1]) from None
         finally:
-            result = self._gc_final_receive_and_kill(persis_info)
+            result = self._gc_final_receive_and_kill(persis_info, aborting)
             self.wcomms = []
             sys.stdout.flush()
             sys.stderr.flush()
         return result
 
-    def _gc_final_receive_and_kill(self, persis_info: dict) -> tuple[dict, int, int]:
-        if any(self.W["persis_state"]):
-            for w in self.W["worker_id"][self.W["persis_state"] > 0]:
-                logger.debug(f"Manager sending PERSIS_STOP to worker {w}")
-                if self.libE_specs.get("final_gen_send", False):
-                    rows_to_send = np.where(self.hist.H["sim_ended"] & ~self.hist.H["gen_informed"])[0]
-                    work = {
-                        "H_fields": self.gen_specs["persis_in"],
-                        "persis_info": persis_info.get(w),
-                        "tag": PERSIS_STOP,
-                        "libE_info": {"persistent": True, "H_rows": rows_to_send},
-                    }
-                    self._check_work_order(work, w, force=True)
-                    self._send_work_order(work, w)
-                    self.hist.update_history_to_gen(rows_to_send)
-                else:
-                    self.wcomms[w].send(PERSIS_STOP, MAN_SIGNAL_KILL)
-                if not self.W[w]["active"]:
-                    self.W[w]["active"] = self.W[w]["persis_state"]
-                self.persis_pending.append(w)
+    def _gc_final_receive_and_kill(self, persis_info: dict, aborting: bool) -> tuple[dict, int, int]:
+        timeout = self.libE_specs["worker_timeout"]
+        deadline = None if timeout is None else time.monotonic() + timeout
+        wallclock_max = self.exit_criteria.get("wallclock_max")
+        while True:
+            self._gc_collect_futures(persis_info)
+            wallclock_expired = wallclock_max is not None and self.term_test_wallclock(wallclock_max)
+            if (
+                aborting
+                or wallclock_expired
+                or not self._gc_futures
+                or (deadline is not None and time.monotonic() >= deadline)
+            ):
+                break
+            time.sleep(0.001)
 
-        exit_flag = 0
-        while self._gc_futures:
-            done = [f for f in self._gc_futures if f.done()]
-            if not done:
-                time.sleep(0.1)
+        timed_out = bool(self._gc_futures) or wallclock_expired
+        for future, (rows, w, _) in list(self._gc_futures.items()):
+            if future.done():
                 continue
-            for future in done:
-                sim_id, w = self._gc_futures.pop(future)
-                try:
-                    out, p_info, calc_status = self._normalize_gc_result(future.result())
-                    D_recv = {
-                        "calc_type": EVAL_SIM_TAG,
-                        "calc_status": calc_status,
-                        "calc_out": out,
-                        "libE_info": {"keep_state": False, "H_rows": [sim_id]},
-                        "persis_info": p_info or {},
-                    }
-                except Exception:
-                    continue
-                self._update_state_on_worker_msg(persis_info, D_recv, w)
+            self.hist.H["kill_sent"][rows] = True
+            if GCSession.cancel(future) or future.done():
+                continue
+            self.hist.H["sim_status"][rows] = WORKER_KILL_ON_TIMEOUT
+            self.W[w]["active"] = 0
+            logger.warning("Stopped waiting for Globus Compute history rows %s; remote work may still finish", rows)
+            del self._gc_futures[future]
+        self._gc_collect_futures(persis_info)
 
-        if 0 in self.W["worker_id"] and self.wcomms[0] is not None:
-            while self.wcomms[0].mail_flag():
-                self._handle_msg_from_worker(persis_info, 0)
-            self.wcomms[0].send(STOP_TAG, MAN_SIGNAL_FINISH)
-
-        self._init_every_k_save(complete=True)
-        self._clean_up_thread()
-
-        if self.live_data is not None:
-            self.live_data.finalize(self.hist)
-
-        persis_info["num_gens_started"] = 0
-        return persis_info, exit_flag, self.elapsed()
+        exit_flag = 2 if timed_out else int(self._gc_failed)
+        try:
+            if not self.WorkerExc:
+                while self.wcomms[0].mail_flag():
+                    self._handle_msg_from_worker(persis_info, 0)
+                self._stop_persistent_workers(persis_info)
+                while self.persis_pending:
+                    if self.wcomms[0].mail_flag():
+                        self._handle_msg_from_worker(persis_info, 0)
+                    else:
+                        time.sleep(0.001)
+        finally:
+            self.hist.save_cache()
+            result = self._finish_shutdown(persis_info, exit_flag)
+        return result
 
     # --- Main loop
 

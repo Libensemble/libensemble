@@ -1,21 +1,20 @@
-import logging
 import os
-from concurrent.futures import Future, TimeoutError
+from collections.abc import Callable, Sequence
+from concurrent.futures import CancelledError, Future, TimeoutError
+from threading import local
 from typing import Any
 
 from libensemble.executors.executor import Application, Executor, ExecutorException, Task, TimeoutExpired
 from libensemble.utils.globus_compute import GCSession
 from libensemble.utils.timer import TaskTimer
 
-logger = logging.getLogger(__name__)
-
 
 class GlobusComputeTask(Task):
-    """A :class:`~libensemble.executors.executor.Task` wrapping a
-    ``concurrent.futures.Future`` returned by Globus Compute.
+    """A :class:`~libensemble.executors.executor.Task` for a remote Python call.
 
-    Instead of managing a local subprocess, this task polls a remote
-    computation via the future's ``done()`` / ``result()`` APIs.
+    Use :meth:`poll` or :meth:`wait` to update task status, and :meth:`result`
+    to retrieve the return value or raise a task error. ``RUNNING`` means
+    the task has not finished; it does not confirm that execution has started.
     """
 
     def __init__(self, future, app=None, app_args=None, workerid=None):
@@ -42,54 +41,59 @@ class GlobusComputeTask(Task):
         self.timer.start()
         self.submit_time = self.timer.tstart
 
-    def _check_poll(self):
-        if self.finished:
-            return False
-        return True
-
     def poll(self):
-        if not self._check_poll():
+        """Update task status without blocking."""
+        if self.finished:
             return
         if self._gc_future.done():
-            try:
-                self._gc_future.result()
-                self.finished = True
-                self.success = True
-                self.state = "FINISHED"
-            except Exception:
-                self.finished = True
-                self.success = False
-                self.state = "FAILED"
-            self.calc_task_timing()
+            self.wait(timeout=0)
         else:
-            self.state = "RUNNING"
             self.runtime = self.timer.elapsed
 
     def wait(self, timeout=None):
-        if not self._check_poll():
+        """Wait for completion and update task status without raising remote errors.
+
+        Raise ``TimeoutExpired`` if the wait exceeds *timeout* seconds.
+        A wait timeout does not cancel the task.
+        """
+        if self.finished:
             return
         try:
-            self._gc_future.result(timeout=timeout)
-            self.finished = True
-            self.success = True
-            self.state = "FINISHED"
+            # A remote TimeoutError is returned as an exception object, not
+            # raised here like a timeout waiting for the future.
+            error = self._gc_future.exception(timeout=timeout)
         except TimeoutError:
-            raise TimeoutExpired(self.name, timeout)
-        except Exception:
-            self.finished = True
-            self.success = False
-            self.state = "FAILED"
-        self.calc_task_timing()
-
-    def kill(self, wait_time=None):
-        self._gc_future.cancel()
-        self.state = "USER_KILLED"
+            raise TimeoutExpired(self.name, timeout) from None
+        except CancelledError:
+            self.state = "USER_KILLED"
+        else:
+            self.success = error is None
+            self.state = "FINISHED" if self.success else "FAILED"
         self.finished = True
         self.calc_task_timing()
 
+    def kill(self, wait_time=None):
+        """Attempt cancellation; *wait_time* is ignored.
+
+        Work already accepted by Globus Compute cannot be stopped by this
+        method. ``USER_KILLED`` confirms local cancellation only; it does
+        not guarantee that the remote callable will not run.
+        """
+        GCSession.cancel(self._gc_future)
+        self.poll()
+
     def result(self, timeout=None):
-        self.wait(timeout=timeout)
-        return self.state
+        """Return the remote value or raise a task error.
+
+        Raise ``TimeoutError`` if the wait exceeds *timeout* seconds or
+        ``concurrent.futures.CancelledError`` if the task was cancelled.
+        To check the libEnsemble state instead, use :meth:`wait` and read
+        ``task.state``.
+        """
+        try:
+            return self._gc_future.result(timeout=timeout)
+        finally:
+            self.poll()
 
     def running(self):
         self.poll()
@@ -112,17 +116,19 @@ class GlobusComputeExecutor(Executor):
 
         from libensemble.executors.globus_compute_executor import GlobusComputeExecutor
 
+        from libensemble import Ensemble
+
         exctr = GlobusComputeExecutor(endpoint_id="...")
+        ensemble = Ensemble(executor=exctr)
 
-    Inside a simulator function::
+    Inside a local simulator function::
 
-        task = info["executor"].submit(func=my_remote_func, app_args=...)
-        while not task.finished:
-            task.poll()
-            if info["executor"].manager_kill_received():
-                task.kill()
-                break
-            time.sleep(0.1)
+        task = libE_info["executor"].submit(func=my_remote_func, app_args=(x,))
+        value = task.result()
+
+    Install ``globus-compute-sdk`` before submitting work. The local simulator
+    can poll the libEnsemble manager for a stop signal; the remote callable
+    cannot.
     """
 
     def __init__(self, endpoint_id: str):
@@ -131,32 +137,35 @@ class GlobusComputeExecutor(Executor):
         self.apps: dict[str, Application] = {}
         self.wait_time = 60
         self.list_of_tasks: list[GlobusComputeTask] = []
-        self.workerID = None
-        self.comm = None
+        self._worker_context = local()
         self.last_task = 0
         self.base_dir = os.getcwd()
 
         self.endpoint_id = endpoint_id
-        self._gc_executor = None
-        self._func_cache: dict[int, str] = {}
 
-    def _ensure_gc(self):
-        if self._gc_executor is None:
-            self._gc_executor = GCSession.get_or_create_executor(self.endpoint_id)
-        return self._gc_executor
+    @property
+    def workerID(self):
+        return getattr(self._worker_context, "worker_id", None)
 
-    def _get_func_id(self, func) -> str:
-        key = id(func)
-        if key in self._func_cache:
-            return self._func_cache[key]
-        executor = self._ensure_gc()
-        if executor is None:
-            raise RuntimeError(
-                "Globus Compute SDK is not installed. " "Install it with: pip install globus-compute-sdk"
-            )
-        fid = executor.register_function(func)
-        self._func_cache[key] = fid
-        return fid
+    @workerID.setter
+    def workerID(self, worker_id):
+        self._worker_context.worker_id = worker_id
+
+    @property
+    def comm(self):
+        return getattr(self._worker_context, "comm", None)
+
+    @comm.setter
+    def comm(self, comm):
+        self._worker_context.comm = comm
+
+    def __getstate__(self):
+        return {k: v for k, v in vars(self).items() if k not in {"_worker_context", "list_of_tasks"}}
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
+        self._worker_context = local()
+        self.list_of_tasks = []
 
     def register_app(
         self,
@@ -167,12 +176,14 @@ class GlobusComputeExecutor(Executor):
         precedent: str = "",
         pyobj: Any | None = None,
     ) -> None:
-        """Register an application.
+        """Register an application backed by a Python callable (*pyobj*).
 
-        If *pyobj* is provided the application is treated as a remote
-        Python callable. Otherwise the base-class behaviour applies
-        (local executable).
+        Registration with Globus Compute is deferred until submission.
+        Entries without *pyobj* cannot be submitted by this executor; it
+        does not launch local executables.
         """
+        if calc_type is not None and calc_type not in self.default_apps:
+            raise ExecutorException(f"Unrecognized calculation type {calc_type}")
         if not app_name:
             app_name = os.path.split(full_path)[1]
 
@@ -180,16 +191,14 @@ class GlobusComputeExecutor(Executor):
         self.apps[app_name] = app
 
         if calc_type is not None:
-            if calc_type not in self.default_apps:
-                raise ExecutorException(f"Unrecognized calculation type {calc_type}")
             self.default_apps[calc_type] = app
 
     def submit(
         self,
         calc_type: str | None = None,
         app_name: str | None = None,
-        app_args: str | None = None,
-        func: Any = None,
+        app_args: Sequence[Any] | None = None,
+        func: Callable[..., Any] | None = None,
         stdout: str | None = None,
         stderr: str | None = None,
         dry_run: bool = False,
@@ -201,20 +210,27 @@ class GlobusComputeExecutor(Executor):
         Parameters
         ----------
         calc_type : str, optional
-            Calculation type (``"sim"`` or ``"gen"``). Used with *app_name*.
+            Select the default application for ``"sim"`` or ``"gen"`` when
+            neither *func* nor *app_name* is supplied.
         app_name : str, optional
             Name of a previously registered application.
-        app_args : str, optional
-            Arguments passed alongside the function.
+        app_args : optional
+            Positional arguments as a non-string sequence, such as a tuple
+            or list. ``None`` means no arguments. To pass a single vector
+            or string, wrap it in a sequence, e.g. ``(vector,)``.
         func : Callable, optional
             A Python callable to execute remotely. Takes precedence over
             *app_name* / *calc_type*.
         stdout, stderr : str, optional
             Ignored (stubs for API compatibility).
         dry_run : bool, optional
-            If True, return a task without actually submitting.
+            ``True`` is unsupported and raises ``NotImplementedError``.
         wait_on_start : bool, optional
-            If True, block until the task is reported as started.
+            ``True`` raises ``NotImplementedError`` because Globus Compute does not report
+            when remote execution starts. Use ``task.wait()`` or
+            ``task.result()`` to wait for completion.
+        **kwargs
+            Ignored; these are not forwarded to the remote callable.
 
         Returns
         -------
@@ -223,38 +239,35 @@ class GlobusComputeExecutor(Executor):
         if dry_run:
             raise NotImplementedError("dry_run is not supported for GlobusComputeExecutor")
 
+        if wait_on_start:
+            raise NotImplementedError("wait_on_start is not supported for GlobusComputeExecutor; use task.wait()")
+
+        if app_args is None:
+            args = ()
+        elif isinstance(app_args, Sequence) and not isinstance(app_args, (str, bytes, bytearray)):
+            args = tuple(app_args)
+        else:
+            raise TypeError("app_args must be a non-string sequence of positional arguments or None")
+
         if func is not None:
-            fid = self._get_func_id(func)
-            app = Application(full_path="", name=func.__name__, calc_type="sim", pyobj=func)
+            name = getattr(func, "__name__", type(func).__name__)
+            app = Application(full_path="", name=name, calc_type="sim", pyobj=func)
         elif app_name is not None:
             app = self.get_app(app_name)
-            if app.pyobj is not None:
-                fid = self._get_func_id(app.pyobj)
-            else:
-                raise ValueError(
-                    f"Application '{app_name}' has no pyobj callable registered. "
-                    "Use the `func=...` argument, or register an app with `pyobj=`."
-                )
         elif calc_type is not None:
             app = self.default_app(calc_type)
-            if app.pyobj is not None:
-                fid = self._get_func_id(app.pyobj)
-            else:
-                raise ValueError(
-                    f"Default {calc_type} app has no pyobj callable. "
-                    "Use the `func=...` argument, or register an app with `pyobj=`."
-                )
         else:
             raise ValueError("One of `func`, `app_name`, or `calc_type` must be provided")
 
-        args = app_args
-        future: Future = self._ensure_gc().submit_to_registered_function(fid, args)
+        if app.pyobj is None:
+            raise ValueError(f"Application '{app.name}' has no pyobj; use `func=` or register with `pyobj=`")
+        if not callable(app.pyobj):
+            raise TypeError(f"Application '{app.name}' requires a callable; use `func=` or register with `pyobj=`")
+
+        executor, fid = GCSession.get_or_create(self.endpoint_id, app.pyobj)
+        future: Future = executor.submit_to_registered_function(fid, args=args)
         task = GlobusComputeTask(future, app=app, app_args=args, workerid=self.workerID)
         self.list_of_tasks.append(task)
-
-        if wait_on_start:
-            task.wait()
-
         return task
 
     def set_workerID(self, workerid) -> None:
