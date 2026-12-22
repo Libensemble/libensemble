@@ -1,258 +1,312 @@
+import pickle
+import sys
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor, TimeoutError
+from threading import Barrier
 from unittest import mock
 
+import numpy as np
 import pytest
 
-from libensemble.executors.globus_compute_executor import (
-    GlobusComputeExecutor,
-    GlobusComputeTask,
-)
+from libensemble.executors.executor import Application, Executor, TimeoutExpired
+from libensemble.executors.globus_compute_executor import GlobusComputeExecutor, GlobusComputeTask
 from libensemble.utils.globus_compute import GCSession
 
 
+@pytest.fixture(autouse=True)
+def clear_session():
+    GCSession.clear()
+    yield
+    GCSession.clear()
+
+
+@pytest.fixture
+def sdk_executor(monkeypatch):
+    sdk = mock.Mock()
+    sdk.submit_to_registered_function.return_value = Future()
+    create = mock.Mock(return_value=sdk)
+    monkeypatch.setattr(GCSession, "_create_executor", create)
+    return sdk, create
+
+
+def remote_func(*args):
+    return args
+
+
+def sim_with_executor(H, persis_info, sim_specs, libE_info):
+    task = libE_info["executor"].submit(func=remote_func, app_args=(H["x"][0],))
+    output = np.zeros(1, dtype=sim_specs["out"])
+    output["f"] = task.result()
+    return output, persis_info
+
+
 class TestGCSession:
-    def setup_method(self):
-        GCSession.clear()
+    def test_get_or_create_executor(self, sdk_executor):
+        sdk, create = sdk_executor
+        assert GCSession.get_or_create_executor("ep-1") is sdk
+        assert GCSession.get_or_create_executor("ep-1") is sdk
+        create.assert_called_once_with("ep-1")
+        sdk.register_function.assert_not_called()
 
-    def test_get_or_create_executor(self):
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_create.return_value = mock_exec
+    def test_get_or_create_caches_by_endpoint_and_callable(self, sdk_executor):
+        sdk, create = sdk_executor
+        other_sdk = mock.Mock()
+        create.side_effect = [sdk, other_sdk]
+        sdk.register_function.side_effect = ["fid-1", "fid-2"]
+        other_sdk.register_function.return_value = "fid-3"
 
-            ex1 = GCSession.get_or_create_executor("ep-1")
-            assert ex1 is mock_exec
-            mock_create.assert_called_once_with("ep-1")
+        def other_func():
+            pass
 
-            ex2 = GCSession.get_or_create_executor("ep-1")
-            assert ex2 is mock_exec
-            mock_create.assert_called_once()
+        assert GCSession.get_or_create("ep-1", remote_func) == (sdk, "fid-1")
+        assert GCSession.get_or_create("ep-1", other_func) == (sdk, "fid-2")
+        assert GCSession.get_or_create("ep-1", remote_func) == (sdk, "fid-1")
+        assert GCSession.get_or_create("ep-2", remote_func) == (other_sdk, "fid-3")
+        assert GCSession.get_or_create("ep-1", other_func) == (sdk, "fid-2")
+        assert sdk.register_function.call_args_list == [mock.call(remote_func), mock.call(other_func)]
+        other_sdk.register_function.assert_called_once_with(remote_func)
+        assert create.call_args_list == [mock.call("ep-1"), mock.call("ep-2")]
 
-    def test_get_or_create_caches_func_id(self):
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_exec.register_function.return_value = "fid-42"
-            mock_create.return_value = mock_exec
+    def test_register_function(self, sdk_executor):
+        sdk, _ = sdk_executor
+        sdk.register_function.return_value = "fid-99"
+        assert GCSession.register_function("ep-1", remote_func) == (sdk, "fid-99")
+        assert GCSession.get_or_create("ep-1", remote_func) == (sdk, "fid-99")
+        sdk.register_function.assert_called_once_with(remote_func)
 
-            def my_func():
-                pass
+    def test_thread_safety(self, sdk_executor):
+        sdk, create = sdk_executor
+        sdk.register_function.return_value = "fid"
 
-            ex1, fid1 = GCSession.get_or_create("ep-1", my_func)
-            assert ex1 is mock_exec
-            assert fid1 == "fid-42"
-            mock_exec.register_function.assert_called_once_with(my_func)
+        def access(_):
+            assert GCSession.get_or_create_executor("ep-t") is sdk
+            return GCSession.get_or_create("ep-t", remote_func)
 
-            ex2, fid2 = GCSession.get_or_create("ep-1", my_func)
-            assert ex2 is mock_exec
-            assert fid2 == "fid-42"
-            mock_exec.register_function.assert_called_once()
-
-    def test_register_function(self):
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_exec.register_function.return_value = "fid-99"
-            mock_create.return_value = mock_exec
-
-            def f():
-                pass
-
-            ex, fid = GCSession.register_function("ep-1", f)
-            assert ex is mock_exec
-            assert fid == "fid-99"
-            mock_exec.register_function.assert_called_once_with(f)
-
-    def test_module_not_found_returns_none(self):
-        GCSession._create_executor = classmethod(lambda cls, eid: None)
-
-        ex = GCSession.get_or_create_executor("ep-1")
-        assert ex is None
-
-        ex, fid = GCSession.get_or_create("ep-1", lambda: None)
-        assert ex is None
-        assert fid is None
-
-    def test_thread_safety(self):
-        import threading
-
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_exec.register_function.return_value = "fid"
-            mock_create.return_value = mock_exec
-
-            errors = []
-
-            def access():
-                try:
-                    for _ in range(100):
-                        GCSession.get_or_create_executor("ep-t")
-                        GCSession.get_or_create("ep-t", lambda: None)
-                except Exception as e:
-                    errors.append(e)
-
-            threads = [threading.Thread(target=access) for _ in range(10)]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-
-            assert not errors, f"Thread safety errors: {errors}"
+        with ThreadPoolExecutor(max_workers=10) as pool:
+            assert list(pool.map(access, range(100))) == [(sdk, "fid")] * 100
+        create.assert_called_once_with("ep-t")
+        sdk.register_function.assert_called_once_with(remote_func)
 
 
 class TestGlobusComputeTask:
-    def make_task(self, future=None, app=None):
-        if app is None:
-            from libensemble.executors.executor import Application
+    @pytest.fixture
+    def future(self):
+        return Future()
 
-            app = Application("", name="test_func", calc_type="sim", pyobj=lambda: None)
-        if future is None:
-            future = mock.MagicMock()
-            future.done.return_value = False
-        return GlobusComputeTask(future, app=app)
+    @pytest.fixture
+    def task(self, future):
+        return GlobusComputeTask(future, app=Application("", name="remote", pyobj=remote_func))
 
-    def test_initial_state(self):
-        task = self.make_task()
+    def test_pending(self, task):
         assert task.state == "RUNNING"
-        assert not task.finished
-        assert task._gc_future is not None
-
-    def test_poll_running(self):
-        future = mock.MagicMock()
-        future.done.return_value = False
-        task = self.make_task(future=future)
-        task.poll()
-        assert task.state == "RUNNING"
+        assert task.running()
+        assert not task.done()
         assert not task.finished
 
-    def test_poll_finished_success(self):
-        future = mock.MagicMock()
-        future.done.return_value = True
-        future.result.return_value = None
-        task = self.make_task(future=future)
-        task.poll()
-        assert task.state == "FINISHED"
-        assert task.finished
+    def test_result(self, task, future):
+        value = {"answer": 42}
+        future.set_result(value)
+        assert task.result(timeout=0) is value
+        assert task.done()
         assert task.success
+        assert task.state == "FINISHED"
+        assert task.total_time is not None
 
-    def test_poll_finished_failure(self):
-        future = mock.MagicMock()
-        future.done.return_value = True
-        future.result.side_effect = RuntimeError("boom")
-        task = self.make_task(future=future)
-        task.poll()
-        assert task.state == "FAILED"
+    @pytest.mark.parametrize("error", [RuntimeError("boom"), TimeoutError("remote timeout")])
+    def test_wait_failure_and_result_exception(self, task, future, error):
+        future.set_exception(error)
+        assert task.wait(timeout=0) is None
         assert task.finished
         assert not task.success
+        assert task.state == "FAILED"
+        with pytest.raises(type(error)) as exc:
+            task.result(timeout=0)
+        assert exc.value is error
 
-    def test_wait_timeout(self):
-        future = mock.MagicMock()
-        future.result.side_effect = TimeoutError("timed out")
-        task = self.make_task(future=future)
-        with pytest.raises(Exception, match="timed out"):
-            task.wait(timeout=0.001)
-
-    def test_kill(self):
-        future = mock.MagicMock()
-        task = self.make_task(future=future)
-        task.kill()
-        assert task.state == "USER_KILLED"
-        assert task.finished
-        future.cancel.assert_called_once()
-
-    def test_running(self):
-        future = mock.MagicMock()
-        future.done.return_value = False
-        task = self.make_task(future=future)
+    def test_wait_timeout(self, task, future):
+        with pytest.raises(TimeoutExpired, match="timed out"):
+            task.wait(timeout=0)
+        with pytest.raises(TimeoutError):
+            task.result(timeout=0)
         assert task.running()
+        assert not task.finished
+        future.set_result(None)
+        task.wait(timeout=0)
+        assert task.state == "FINISHED"
 
-    def test_done(self):
-        future = mock.MagicMock()
-        future.done.return_value = True
-        future.result.return_value = None
-        task = self.make_task(future=future)
-        assert task.done()
+    def test_kill_cancellable(self, task, future):
+        task.kill()
+        assert future.cancelled()
+        assert task.cancelled()
+        assert task.finished
+        assert not task.success
+        assert task.state == "USER_KILLED"
+        with pytest.raises(CancelledError):
+            task.result()
 
-    def test_not_done(self):
-        future = mock.MagicMock()
-        future.done.return_value = False
-        task = self.make_task(future=future)
-        assert not task.done()
+    def test_kill_refused(self, task, future):
+        assert future.set_running_or_notify_cancel()
+        task.kill()
+        assert not task.cancelled()
+        assert not task.finished
+        assert task.state == "RUNNING"
+        future.set_result(42)
+        assert task.result() == 42
+
+    def test_kill_after_service_acknowledgment(self, task, future):
+        # ComputeFuture can still be locally cancellable after assignment of a
+        # service-side task ID, but doing so would lose the result, not stop work.
+        future.task_id = "remote-task-id"
+        task.kill()
+        assert not future.cancelled()
+        assert not task.finished
+        future.set_result(42)
+        assert task.result() == 42
+
+    def test_kill_completed(self, task, future):
+        future.set_result(42)
+        task.kill()
+        assert task.state == "FINISHED"
+        assert task.success
+        assert not task.cancelled()
+        assert task.result() == 42
 
 
 class TestGlobusComputeExecutor:
-    def setup_method(self):
-        GCSession.clear()
-
-    def test_init(self):
+    def test_init_is_lazy_and_does_not_auto_register(self, sdk_executor):
+        _, create = sdk_executor
+        previous_executor = Executor.executor
         exctr = GlobusComputeExecutor(endpoint_id="ep-test")
         assert exctr.endpoint_id == "ep-test"
-        assert exctr._gc_executor is None
         assert exctr.workerID is None
+        assert Executor.executor is previous_executor
+        create.assert_not_called()
 
-    def test_submit_with_func(self):
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_exec.register_function.return_value = "fid-xyz"
-            mock_create.return_value = mock_exec
+    @pytest.mark.parametrize(
+        "app_args, expected",
+        [
+            (None, ()),
+            ([], ()),
+            (([1, 2],), ([1, 2],)),
+            (["hello", 2], ("hello", 2)),
+        ],
+    )
+    def test_submit_with_func(self, sdk_executor, app_args, expected):
+        sdk, _ = sdk_executor
+        sdk.register_function.return_value = "fid"
+        exctr = GlobusComputeExecutor(endpoint_id="ep-test")
 
-            exctr = GlobusComputeExecutor(endpoint_id="ep-test")
-            exctr._ensure_gc()
+        task = exctr.submit(func=remote_func, app_args=app_args)
+        assert isinstance(task, GlobusComputeTask)
+        assert task.app.name == "remote_func"
+        assert task.app_args == expected
+        assert exctr.list_of_tasks == [task]
+        sdk.register_function.assert_called_once_with(remote_func)
+        sdk.submit_to_registered_function.assert_called_once_with("fid", args=expected)
 
-            future_mock = mock.MagicMock()
-            mock_exec.submit_to_registered_function.return_value = future_mock
+    @pytest.mark.parametrize("app_args", ["hello", b"hello", bytearray(b"hello"), 42, {"a": 1}, {1, 2}])
+    def test_invalid_app_args(self, sdk_executor, app_args):
+        _, create = sdk_executor
+        exctr = GlobusComputeExecutor(endpoint_id="ep-test")
+        with pytest.raises(TypeError, match="app_args.*non-string sequence"):
+            exctr.submit(func=remote_func, app_args=app_args)
+        create.assert_not_called()
 
-            def my_func(x):
-                return x * 2
+    @pytest.mark.parametrize("selector", [{"app_name": "myapp"}, {"calc_type": "sim"}])
+    def test_submit_with_registered_app_pyobj(self, sdk_executor, selector):
+        sdk, create = sdk_executor
+        sdk.register_function.return_value = "fid-app"
+        exctr = GlobusComputeExecutor(endpoint_id="ep-test")
+        exctr.register_app("/fake/path", app_name="myapp", calc_type="sim", pyobj=remote_func)
+        create.assert_not_called()
 
-            task = exctr.submit(func=my_func, app_args="hello")
-            assert isinstance(task, GlobusComputeTask)
-            assert task._gc_future is future_mock
-            assert task.app is not None
-            assert task.app.name == "my_func"
-
-    def test_submit_with_registered_app_pyobj(self):
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_exec.register_function.return_value = "fid-app"
-            mock_create.return_value = mock_exec
-
-            exctr = GlobusComputeExecutor(endpoint_id="ep-test")
-            exctr._ensure_gc()
-
-            def app_func():
-                return 42
-
-            exctr.register_app("/fake/path", app_name="myapp", calc_type="sim", pyobj=app_func)
-
-            future_mock = mock.MagicMock()
-            mock_exec.submit_to_registered_function.return_value = future_mock
-
-            task = exctr.submit(app_name="myapp")
-            assert isinstance(task, GlobusComputeTask)
-            assert task.app.name == "myapp"
+        task = exctr.submit(**selector)
+        assert task.app.name == "myapp"
+        sdk.register_function.assert_called_once_with(remote_func)
+        sdk.submit_to_registered_function.assert_called_once_with("fid-app", args=())
 
     def test_submit_without_func_or_app_raises(self):
         exctr = GlobusComputeExecutor(endpoint_id="ep-test")
-        with pytest.raises(ValueError):
+        with pytest.raises(ValueError, match="must be provided"):
             exctr.submit()
-
-    def test_register_function_caching(self):
-        with mock.patch.object(GCSession, "_create_executor") as mock_create:
-            mock_exec = mock.MagicMock()
-            mock_exec.register_function.return_value = "fid-cached"
-            mock_create.return_value = mock_exec
-
-            exctr = GlobusComputeExecutor(endpoint_id="ep-test")
-            exctr._ensure_gc()
-
-            def my_func():
-                pass
-
-            fid1 = exctr._get_func_id(my_func)
-            fid2 = exctr._get_func_id(my_func)
-            assert fid1 == fid2
-            assert mock_exec.register_function.call_count == 1
 
     def test_register_app_no_pyobj(self):
         exctr = GlobusComputeExecutor(endpoint_id="ep-test")
         exctr.register_app("/bin/echo", app_name="echo", calc_type="sim")
-        app = exctr.get_app("echo")
-        assert app.pyobj is None
-        assert app.full_path == "/bin/echo"
+        with pytest.raises(ValueError, match="no pyobj"):
+            exctr.submit(app_name="echo")
+
+    @pytest.mark.parametrize("flag", ["dry_run", "wait_on_start"])
+    def test_unsupported_submit_flags(self, sdk_executor, flag):
+        _, create = sdk_executor
+        exctr = GlobusComputeExecutor(endpoint_id="ep-test")
+        with pytest.raises(NotImplementedError, match=flag):
+            exctr.submit(func=remote_func, **{flag: True})
+        create.assert_not_called()
+
+    def test_cache_shared_across_wrappers(self, sdk_executor):
+        sdk, create = sdk_executor
+        sdk.register_function.return_value = "fid"
+        first = GlobusComputeExecutor(endpoint_id="ep-test")
+        second = GlobusComputeExecutor(endpoint_id="ep-test")
+        first.submit(func=remote_func)
+        second.submit(func=remote_func)
+        create.assert_called_once_with("ep-test")
+        sdk.register_function.assert_called_once_with(remote_func)
+        assert sdk.submit_to_registered_function.call_count == 2
+
+    def test_missing_sdk(self, monkeypatch):
+        monkeypatch.setitem(sys.modules, "globus_compute_sdk", None)
+        exctr = GlobusComputeExecutor(endpoint_id="ep-test")
+        with pytest.raises(ModuleNotFoundError, match=r"pip install globus-compute-sdk"):
+            exctr.submit(func=remote_func)
+
+    def test_worker_context_is_thread_local_and_not_pickled(self):
+        executor = GlobusComputeExecutor(endpoint_id="ep-test")
+        barrier = Barrier(2, timeout=5)
+
+        def check_worker(worker_id):
+            comm = object()
+            executor.set_worker_info(comm, worker_id)
+            barrier.wait()
+            assert executor.workerID == worker_id and executor.comm is comm
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            list(pool.map(check_worker, (1, 2)))
+        executor.set_worker_info(lambda: None, 3)
+        restored = pickle.loads(pickle.dumps(executor))
+        assert restored.endpoint_id == executor.endpoint_id
+        assert restored.workerID is None and restored.comm is None
+
+    def test_explicit_executor_reaches_local_simulator(self, sdk_executor, monkeypatch, tmp_path):
+        from gest_api.vocs import VOCS
+
+        from libensemble import Ensemble
+        from libensemble.gen_classes.preloaded import PreloadedSampleGenerator
+        from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
+
+        sdk, _ = sdk_executor
+        sdk.register_function.return_value = "fid"
+        sdk.submit_to_registered_function.return_value.set_result(42)
+        monkeypatch.chdir(tmp_path)
+        monkeypatch.setattr(Executor, "executor", None)
+        exctr = GlobusComputeExecutor(endpoint_id="ep-test")
+        vocs = VOCS(variables={"x": [0.0, 1.0]}, objectives={"f": "MINIMIZE"})
+
+        ensemble = Ensemble(
+            executor=exctr,
+            libE_specs=LibeSpecs(
+                comms="threads",
+                nworkers=1,
+                disable_log_files=True,
+                disable_resource_manager=True,
+                final_gen_send=True,
+            ),
+            sim_specs=SimSpecs(sim_f=sim_with_executor, inputs=["x"], outputs=[("f", float)]),
+            gen_specs=GenSpecs(generator=PreloadedSampleGenerator([{"x": 0.5}], vocs=vocs), vocs=vocs),
+        )
+        history, _, flag = ensemble.run(sim_max=1)
+        assert flag == 0
+        assert history["f"][0] == 42.0
+        assert history["sim_ended"][0]
+        assert len(exctr.list_of_tasks) == 1
+        sdk.submit_to_registered_function.assert_called_once_with("fid", args=(0.5,))

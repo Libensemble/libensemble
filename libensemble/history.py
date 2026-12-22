@@ -6,7 +6,7 @@ from pathlib import Path
 import numpy as np
 import numpy.typing as npt
 
-from libensemble.tools.fields_keys import libE_fields, protected_libE_fields
+from libensemble.tools.fields_keys import globus_compute_fields, libE_fields, protected_libE_fields
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +54,8 @@ class History:
 
         # Combine all 'out' fields (if they exist) in sim_specs, gen_specs, alloc_specs
         specs = [sim_specs, gen_specs, alloc_specs]
-        specs_dtype_list = list(set(libE_fields + sum([k.get("out", []) for k in specs if k], [])))
+        status_fields = globus_compute_fields if sim_specs.get("globus_compute_endpoint") else []
+        specs_dtype_list = list(set(libE_fields + status_fields + sum([k.get("out", []) for k in specs if k], [])))
 
         if len(H0):
             # remove duplicate fields from specs dtype list if those already in H0 (H0 takes precedence)

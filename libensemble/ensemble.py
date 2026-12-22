@@ -200,7 +200,9 @@ class Ensemble:
         if self._libE_specs:
             self._known_comms = getattr(self._libE_specs, "comms", "")
 
-        if self._known_comms == "local":
+        if self._gc_only:
+            self.is_manager = True
+        elif self._known_comms == "local":
             self.is_manager = True
             if not self.nworkers:
                 raise ValueError("nworkers must be specified if comms is 'local'")
@@ -209,9 +211,17 @@ class Ensemble:
             # Set internal _nworkers - not libE_specs (avoid "nworkers will be ignored" warning)
             self._nworkers, self.is_manager = mpi_init(getattr(self._libE_specs, "mpi_comm", None))
 
+    @property
+    def _gc_only(self) -> bool:
+        return bool(getattr(self.sim_specs, "globus_compute_endpoint", None))
+
     def _parse_args(self) -> tuple[int, bool, LibeSpecs]:
         # Set internal _nworkers - not libE_specs (avoid "nworkers will be ignored" warning)
-        self._nworkers, self.is_manager, libE_specs_parsed, self.extra_args = parse_args_f()
+        if self._gc_only:
+            parsed = parse_args_f(globus_compute=True, nworkers=self._libE_specs.nworkers)
+        else:
+            parsed = parse_args_f()
+        self._nworkers, self.is_manager, libE_specs_parsed, self.extra_args = parsed
 
         if not self._libE_specs:
             self._libE_specs = LibeSpecs(**libE_specs_parsed)
@@ -272,7 +282,7 @@ class Ensemble:
 
         # --- workers: must be determinable ---
         comms = getattr(self._libE_specs, "comms", "mpi")
-        if comms in ("local", "threads") and not self.nworkers:
+        if not self._gc_only and comms in ("local", "threads") and not self.nworkers:
             issues.append(
                 f"libE_specs.comms is '{comms}' but 'nworkers' is not set. "
                 "Set 'libE_specs.nworkers' or pass '--nworkers N' on the command line."
@@ -476,6 +486,8 @@ class Ensemble:
 
     @property
     def nworkers(self):
+        if self._gc_only:
+            return self._libE_specs.nworkers or 1
         return self._nworkers or self._libE_specs.nworkers
 
     @nworkers.setter

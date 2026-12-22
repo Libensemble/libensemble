@@ -1,7 +1,5 @@
-import logging
+import os
 import threading
-
-logger = logging.getLogger(__name__)
 
 
 class GCSession:
@@ -25,63 +23,61 @@ class GCSession:
                 return cls._instances[endpoint_id][0]
 
             executor = cls._create_executor(endpoint_id)
-            if executor is None:
-                return None
-
-            cls._instances[endpoint_id] = (executor, None)
+            cls._instances[endpoint_id] = (executor, {})
             return executor
 
     @classmethod
     def get_or_create(cls, endpoint_id: str, func):
         """Get or create a cached ``(executor, func_id)`` pair.
 
-        The first call for an endpoint creates the executor and registers
-        the callable. Subsequent calls return the cached pair (the
-        registered function is re-used).
+        The same callable is registered only once per endpoint and process.
         """
         with cls._lock:
-            if endpoint_id in cls._instances:
-                executor, existing_fid = cls._instances[endpoint_id]
-                if existing_fid is not None:
-                    return executor, existing_fid
-                func_id = executor.register_function(func)
-                cls._instances[endpoint_id] = (executor, func_id)
-                return executor, func_id
-
-            executor = cls._create_executor(endpoint_id)
-            if executor is None:
-                return None, None
-
-            func_id = executor.register_function(func)
-            cls._instances[endpoint_id] = (executor, func_id)
-            return executor, func_id
+            if endpoint_id not in cls._instances:
+                cls._instances[endpoint_id] = (cls._create_executor(endpoint_id), {})
+            executor, functions = cls._instances[endpoint_id]
+            if func not in functions:
+                functions[func] = executor.register_function(func)
+            return executor, functions[func]
 
     @classmethod
     def register_function(cls, endpoint_id: str, func):
-        """Register an additional function with an existing executor.
-
-        Returns ``(executor, func_id)``. Unlike :meth:`get_or_create`,
-        this always registers and never caches the func_id (caller should
-        cache it themselves).
-        """
-        executor = cls.get_or_create_executor(endpoint_id)
-        if executor is None:
-            return None, None
-        func_id = executor.register_function(func)
-        return executor, func_id
+        """Register a callable if needed and return ``(executor, func_id)``."""
+        return cls.get_or_create(endpoint_id, func)
 
     @classmethod
     def _create_executor(cls, endpoint_id: str):
+        return GCSession.require_sdk()(endpoint_id=endpoint_id)
+
+    @staticmethod
+    def require_sdk():
         try:
             from globus_compute_sdk import Executor
-        except ModuleNotFoundError:
-            logger.warning("Globus Compute use detected but Globus Compute not importable. " "Is it installed?")
-            logger.warning("Running function evaluations normally on local resources.")
-            return None
-        return Executor(endpoint_id=endpoint_id)
+        except ModuleNotFoundError as exc:
+            if exc.name != "globus_compute_sdk":
+                raise
+            raise ModuleNotFoundError(
+                "Globus Compute requires globus-compute-sdk. Install it with `pip install globus-compute-sdk`.",
+                name="globus_compute_sdk",
+            ) from exc
+        return Executor
+
+    @staticmethod
+    def cancel(future):
+        """Attempt cancellation before the SDK gives the future a remote task ID."""
+        return not future.done() and getattr(future, "task_id", None) is None and future.cancel()
 
     @classmethod
     def clear(cls):
         """Clear the cache (primarily for testing)."""
         with cls._lock:
             cls._instances.clear()
+
+    @classmethod
+    def _reset_after_fork(cls):
+        cls._instances = {}
+        cls._lock = threading.Lock()
+
+
+if hasattr(os, "register_at_fork"):
+    os.register_at_fork(after_in_child=GCSession._reset_after_fork)

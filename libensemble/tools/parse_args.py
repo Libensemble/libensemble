@@ -65,7 +65,7 @@ def _local_parse_args(args):
     return nworkers, True, libE_specs, args.tester_args
 
 
-def parse_args():
+def parse_args(*, globus_compute=False, nworkers=None):
     """
     Parses command-line arguments.
 
@@ -137,6 +137,12 @@ def parse_args():
 
     """
     args, misc_args = parser.parse_known_args(sys.argv[1:])
+
+    if globus_compute:
+        if args.pwd is not None:
+            os.chdir(args.pwd)
+        count = args.nworkers if args.nworkers is not None else nworkers
+        return count or 1, True, {"comms": "local", "nworkers": count}, misc_args
 
     # Assume local if nworkers is set.
     if args.comms is None:

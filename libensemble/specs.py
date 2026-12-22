@@ -115,9 +115,10 @@ class SimSpecs(BaseModel):
 
     globus_compute_endpoint: str | None = ""
     """
-    A Globus Compute (https://www.globus.org/compute) ID corresponding to an active endpoint on a remote system.
-    libEnsemble's workers will submit simulator function instances to this endpoint instead of
-    calling them locally.
+    ID of an active Globus Compute endpoint. When set, the manager submits non-persistent
+    simulations directly to the endpoint, with no local simulation workers or local resource
+    manager. The generator stays local. Requires ``globus-compute-sdk``.
+    See :ref:`gc_only_mode`.
     """
 
     threaded: bool | None = False
@@ -473,7 +474,9 @@ class LibeSpecs(BaseModel):
     """
 
     nworkers: int | None = 0
-    """ Number of worker processes in ``"local"`` or ``"threads"``."""
+    """Number of workers in ``"local"`` or ``"threads"`` mode. In :ref:`gc_only_mode`,
+    this limits outstanding remote tasks instead. Zero or ``None`` means one in that mode.
+    """
 
     gen_on_worker: bool = False
     """ Instructs libEnsemble to run generator functions on a worker rank.
@@ -532,7 +535,10 @@ class LibeSpecs(BaseModel):
     """ Prefix for ``H`` filename."""
 
     worker_timeout: int | None = 1
-    """ On libEnsemble shutdown, number of seconds after which workers considered timed out, then terminated. """
+    """Worker shutdown timeout in seconds. In :ref:`gc_only_mode`, this controls how long
+    the manager waits for remote results during shutdown. ``None`` removes this
+    limit; ``wallclock_max`` still applies. Remote execution may continue after timeout.
+    """
 
     kill_canceled_sims: bool | None = False
     """
