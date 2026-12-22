@@ -124,6 +124,19 @@ ranks could do this::
             raise RuntimeError(f"forces finished with task state {task.state}")
         return {"f": float(task.read_stdout().strip())}
 
+.. note::
+
+   If your Globus Compute MPI endpoint runs multiple libEnsemble instances in
+   the same Slurm allocation, configure **the remote** instances
+   to discover only the nodes Parsl assigned to its task, rather than the full
+   allocation reported by ``SLURM_NODELIST``:
+
+   .. code-block:: python
+
+       libE_specs["resource_info"] = {
+           "nodelist_env_slurm": "PARSL_MPI_NODELIST",
+       }
+
 .. _gc_executor_approach:
 
 Submission from a local simulator
