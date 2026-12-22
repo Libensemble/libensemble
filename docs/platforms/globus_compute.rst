@@ -126,7 +126,7 @@ ranks could do this::
 
 .. note::
 
-   If your Globus Compute MPI endpoint runs multiple libEnsemble instances in
+   If your Globus Compute MPI endpoint runs multiple *MPI libEnsemble instances* in
    the same Slurm allocation, configure **the remote** instances
    to discover only the nodes Parsl assigned to its task, rather than the full
    allocation reported by ``SLURM_NODELIST``:
