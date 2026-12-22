@@ -21,7 +21,13 @@ from libensemble.executors import GlobusComputeExecutor
 from libensemble.gen_classes.external.sampling import UniformSample
 from libensemble.gen_classes.preloaded import PreloadedSampleGenerator
 from libensemble.libE import libE
-from libensemble.message_numbers import MAN_SIGNAL_KILL, TASK_FAILED, WORKER_DONE, WORKER_KILL_ON_TIMEOUT
+from libensemble.message_numbers import (
+    CACHE_RETRIEVE,
+    MAN_SIGNAL_KILL,
+    TASK_FAILED,
+    WORKER_DONE,
+    WORKER_KILL_ON_TIMEOUT,
+)
 from libensemble.specs import AllocSpecs, GenSpecs, LibeSpecs, SimSpecs
 from libensemble.utils.globus_compute import GCSession
 
@@ -206,8 +212,53 @@ def test_submission_error_and_gest_simulator_error(monkeypatch):
     assert "deliberate gest-api simulator error" in str(executor.futures[0].exception())
 
 
+@pytest.mark.parametrize("batch", [False, True])
+def test_cache_saved_and_reused(monkeypatch, tmp_path, batch):
+    executor = FakeExecutor()
+    setup_sdk(monkeypatch, executor)
+
+    def run(threshold):
+        sim_specs, gen_specs, sampler = make_specs(batch_size=2)
+        alloc = batch_alloc() if batch else AllocSpecs()
+        libe = LibeSpecs(
+            disable_log_files=True,
+            cache_long_sims=True,
+            cache_dir=tmp_path,
+            cache_min_runtime=threshold,
+            final_gen_send=True,
+        )
+        H, _, flag = libE(sim_specs, gen_specs, {"sim_max": 2}, alloc_specs=alloc, libE_specs=libe)
+        assert flag == 0 and len(sampler.feedback) == 2 and H["sim_ended"].all()
+        return H
+
+    fast = run(100)
+    assert all(fast["sim_status"] == WORKER_DONE)
+    assert len(executor.rows) == (1 if batch else 2)
+    assert not list(tmp_path.glob("*.meta.json"))
+
+    first = run(0)
+    assert all(first["sim_status"] == WORKER_DONE)
+    assert len(executor.rows) == (2 if batch else 4)
+    assert len(list(tmp_path.glob("*.meta.json"))) == 1
+
+    cached = run(100)
+    assert len(executor.rows) == (2 if batch else 4)
+    assert all(cached["sim_status"] == CACHE_RETRIEVE)
+    np.testing.assert_array_equal(first["f"], cached["f"])
+
+    if batch:
+        (cache_file,) = tmp_path.glob("*.npy")
+        entries = np.load(cache_file, allow_pickle=True)
+        assert len(entries) == 2 and "sim_status" not in entries.dtype.names
+        np.save(cache_file, entries[:1])
+        rerun = run(100)
+        assert executor.rows == [[0, 1], [0, 1], [0, 1]]
+        assert all(rerun["sim_status"] == WORKER_DONE)
+        np.testing.assert_array_equal(first["f"], rerun["f"])
+
+
 @pytest.mark.parametrize("final_drain", [False, True])
-def test_failure_status(monkeypatch, final_drain):
+def test_failure_status(monkeypatch, tmp_path, final_drain):
     executor = FakeExecutor(run=False)
     setup_sdk(monkeypatch, executor)
     sim_specs, gen_specs, sampler = make_specs(batch_size=2)
@@ -224,9 +275,17 @@ def test_failure_status(monkeypatch, final_drain):
         gen_specs,
         {"sim_max": 4, "stop_val": ("f", 0.01)},
         alloc_specs=batch_alloc(alloc),
-        libE_specs=LibeSpecs(nworkers=1, disable_log_files=True, final_gen_send=True),
+        libE_specs=LibeSpecs(
+            nworkers=1,
+            disable_log_files=True,
+            final_gen_send=True,
+            cache_long_sims=True,
+            cache_dir=tmp_path,
+            cache_min_runtime=0,
+        ),
     )
     assert flag == 1
+    assert not list(tmp_path.glob("*.meta.json"))
     assert H["sim_ended"].sum() == (2 if final_drain else 4)
     assert all(H["sim_status"][H["sim_ended"]] == TASK_FAILED)
     assert len(sampler.feedback) == H["sim_ended"].sum()
@@ -268,7 +327,7 @@ def test_requested_cancellation_preserves_batch_slot(monkeypatch, cancel_succeed
 
 @pytest.mark.parametrize("running", [False, True])
 @pytest.mark.parametrize("wallclock", [False, True])
-def test_shutdown_cancellation(monkeypatch, running, wallclock):
+def test_shutdown_cancellation(monkeypatch, tmp_path, running, wallclock):
     executor = FakeExecutor(run=False)
     setup_sdk(monkeypatch, executor)
     sim_specs, gen_specs, _ = make_specs(batch_size=2)
@@ -287,9 +346,17 @@ def test_shutdown_cancellation(monkeypatch, running, wallclock):
         gen_specs,
         {"wallclock_max": 0.2} if wallclock else {"sim_max": 2},
         alloc_specs=batch_alloc(alloc),
-        libE_specs=LibeSpecs(nworkers=1, disable_log_files=True, worker_timeout=None if wallclock else 0),
+        libE_specs=LibeSpecs(
+            nworkers=1,
+            disable_log_files=True,
+            worker_timeout=None if wallclock else 0,
+            cache_long_sims=True,
+            cache_dir=tmp_path,
+            cache_min_runtime=0,
+        ),
     )
     assert flag == 2 and executor.peak == 1
+    assert not list(tmp_path.glob("*.meta.json"))
     assert np.all(H["kill_sent"]) and np.all(H["sim_started"])
     assert np.all(H["sim_ended"] == (not running))
     assert np.all(H["sim_status"] == (WORKER_KILL_ON_TIMEOUT if running else MAN_SIGNAL_KILL))

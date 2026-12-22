@@ -15,8 +15,7 @@ automatically installed alongside libEnsemble:
 * gest-api_
 
 Python and NumPy minimum versions follow the `Scientific Python SPEC 0`_
-support window: three years for Python and two years for core packages.
-The NumPy upper bound is a separate project constraint.
+support window.
 
 We recommend installing in a virtual environment from ``uv``, ``conda`` or another source.
 
@@ -40,10 +39,8 @@ instances to remote Globus Compute endpoints::
 
     pip install globus-compute-sdk
 
-This is an optional dependency; libEnsemble operates normally without it.
-It is required when configuring ``SimSpecs.globus_compute_endpoint`` or
-submitting with ``GlobusComputeExecutor``. Missing SDK support raises an
-installation error; libEnsemble does not fall back to local execution.
+Missing SDK support raises an installation error;
+libEnsemble does not fall back to local execution.
 
 See :ref:`Globus Compute - Remote User Functions<globus_compute_ref>` for
 usage, and the :doc:`GlobusComputeExecutor API reference</executor/ex_globus_compute>`

@@ -9,7 +9,7 @@ submit simulation work directly from the manager or let a local simulator
 submit individual calls through a ``GlobusComputeExecutor``.
 
 Both approaches require an authenticated `Globus`_ client, an active
-`Globus Compute endpoint`_, and the SDK on the machine running libEnsemble::
+`Globus Compute endpoint`_, and the SDK installed on the machine running libEnsemble::
 
     pip install globus-compute-sdk
 
@@ -24,16 +24,15 @@ cannot use the libEnsemble manager communicator.
 Manager-side submission (GC-only mode)
 ---------------------------------------
 
-Set ``SimSpecs.globus_compute_endpoint`` to your endpoint ID and run the script
-with Python, not an MPI launcher. Simulations run remotely without local
+Set ``SimSpecs.globus_compute_endpoint`` to your endpoint ID and run the script *without*
+an MPI launcher. Simulations run remotely without local
 simulation workers. The generator stays local, even if ``gen_on_worker`` is set.
-The endpoint needs libEnsemble and the dependencies your simulation uses,
-including ``gest-api`` for a gest-api simulator. Use a non-persistent
-``simulator`` or legacy ``sim_f``. Local resource management, simulation-directory
-staging, and ``cache_long_sims`` are not available in this mode.
+The endpoint needs libEnsemble and the dependencies your simulation uses.
+Use a non-persistent ``simulator`` or legacy ``sim_f``. Local resource management and
+simulation-directory staging are not available in this mode.
 
 Use ``LibeSpecs.nworkers`` to limit how many remote tasks can be outstanding
-at once (default: one; ``0`` or ``None`` also means one). The endpoint decides
+at once (default: one). The endpoint decides
 how many run in parallel. If your allocator groups several rows into one
 simulation call, the batch counts as one remote task. A legacy ``sim_f`` receives
 the whole batch; a gest-api ``simulator`` still receives one point at a time.
@@ -78,15 +77,19 @@ This script samples a scalar and evaluates it remotely. Set
             raise SystemExit(f"Ensemble finished with flag {flag}")
         print(H["f"].min())
 
+Caching remote results
+~~~~~~~~~~~~~~~~~~~~~~
+
+Set ``LibeSpecs(cache_long_sims=True, cache_min_runtime=1.0)`` to reuse results
+for matching inputs. The threshold is in seconds and *includes* remote queueing
+and result transfer. A batch is reused only if every row matches a cached
+entry; otherwise the whole batch is submitted unchanged. Use caching only when
+results depend on the inputs, not on other points in the batch or simulator
+state. See
+:doc:`Cache settings <../data_structures/libE_specs/libE_specs_cache>`.
+
 Results, timeouts, and cancellation
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
-
-Check the run flag: ``0`` means normal completion, ``1`` means a submission or
-evaluation failed, and ``2`` means a timeout (which takes precedence). Errors
-are logged. Failed rows count toward ``sim_max`` but do not satisfy ``stop_val``.
-They are marked ended without writing outputs, so check ``H["sim_status"]``
-before using results. Include ``sim_status`` in ``GenSpecs.persis_in`` if the
-generator also needs to check the status.
 
 After stopping new submissions, the manager waits up to ``worker_timeout``
 seconds for outstanding results (default: one second; ``None`` removes this
@@ -96,25 +99,19 @@ generator. These limits apply to waiting for remote results, not to
 authentication, generator cleanup, or Python process exit.
 
 Cancellation is best effort and does not guarantee that remote work stops.
-With ``kill_canceled_sims=True``, set ``cancel_requested`` on every row in a
+With ``kill_canceled_sims=True``, set ``cancel_requested`` on *every row* in a
 batch to request cancellation of that batch. The manager also tries to cancel
-outstanding work when it stops waiting. History records the outcome using
-constants from ``libensemble.message_numbers``:
-
-* ``TASK_FAILED``: the submission or evaluation failed.
-* ``MAN_SIGNAL_KILL``: cancellation was confirmed locally; the rows are marked ended.
-* ``WORKER_KILL_ON_TIMEOUT``: the manager stopped waiting without a result or
-  confirmed cancellation; the rows remain unfinished.
+outstanding work when it stops waiting.
 
 Launching an MPI application on the endpoint
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
 
 A remote simulator can launch an MPI application only if the endpoint's job
 allocation, execution environment, and site policy support it. Configure an
-appropriate MPI runtime and launcher, obtain the required ranks, and make sure
-the executable and its data are available on the endpoint filesystem. Local
-libEnsemble resources are not passed to the endpoint. For example, a remote
-simulator on an endpoint with MPICH and four allocated ranks could do this::
+appropriate MPI runtime and launcher, and make sure
+the executable and its data are available on the endpoint filesystem.
+For example, a remote simulator on an endpoint with MPICH and four allocated
+ranks could do this::
 
     def mpi_simulator(point):
         from libensemble.executors import MPIExecutor
@@ -126,8 +123,6 @@ simulator on an endpoint with MPICH and four allocated ranks could do this::
         if not task.success:
             raise RuntimeError(f"forces finished with task state {task.state}")
         return {"f": float(task.read_stdout().strip())}
-
-This example assumes the application prints only the objective value to stdout.
 
 .. _gc_executor_approach:
 
@@ -142,7 +137,7 @@ manager for a stop signal; the remote callable cannot.
 
 Set ``LIBE_GLOBUS_COMPUTE_ENDPOINT`` before running this script. ``app_args`` is
 a sequence of positional arguments: ``(vector,)`` passes the vector as one
-argument. With no arguments, omit ``app_args`` or pass ``()``.
+argument.
 
 .. code-block:: python
 

@@ -163,7 +163,7 @@ The :doc:`GlobusComputeExecutor<ex_globus_compute>` submits Python callables
 to remote `Globus Compute`_ endpoints instead of launching local subprocesses.
 It exposes the same ``submit()`` / ``poll()`` / ``kill()`` interface as other
 libEnsemble executors, but cancellation is best effort and does not stop
-acknowledged remote work. Pass the instance to ``Ensemble(executor=...)`` and
+accepted remote work. Pass the instance to ``Ensemble(executor=...)`` and
 retrieve it from ``libE_info["executor"]`` in the local simulator.
 
 See :ref:`Globus Compute - Remote User Functions<globus_compute_ref>` for an

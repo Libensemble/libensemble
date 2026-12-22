@@ -277,8 +277,6 @@ def libE(
         GCSession.require_sdk()
         if (libE_specs.get("nworkers") or 0) < 0:
             raise ValueError("nworkers must be nonnegative in Globus Compute mode")
-        if libE_specs.get("cache_long_sims"):
-            raise ValueError("cache_long_sims is not supported in Globus Compute mode")
         libE_specs["_gc_only"] = True
         libE_specs["nworkers"] = libE_specs.get("nworkers") or 1
         libE_specs["gen_workers"] = []

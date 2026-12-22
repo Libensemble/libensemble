@@ -8,7 +8,7 @@ submits Python callables to a remote `Globus Compute`_ endpoint instead of
 launching local subprocesses. It can be used inside simulator functions in the
 same way as the :doc:`MPI Executor<ex_mpi>`, retrieving it from
 ``libE_info["executor"]``. Pass the instance explicitly to
-``Ensemble(executor=executor)``.
+``Ensemble(executor=executor)`` in your top-level script.
 
 See :ref:`Globus Compute - Remote User Functions<globus_compute_ref>` for an
 overview of the two GC integration modes (manager-side GC-only and user-facing
@@ -41,9 +41,9 @@ Tasks are created and returned by
 raises an exception if the task failed. Code that previously used ``result()`` to
 obtain a state string should call ``wait()`` and read ``task.state`` instead.
 
-``app_args`` is a sequence of positional arguments, not a command line.
+``app_args`` is a sequence of positional arguments, unlike the other executors.
 ``dry_run=True`` and ``wait_on_start=True`` are unsupported.
-Calling ``kill()`` attempts cancellation. It does not stop work already
+Calling ``kill()`` attempts cancellation; it does not stop work already
 accepted by Globus Compute.
 
 .. autoclass:: libensemble.executors.globus_compute_executor.GlobusComputeTask

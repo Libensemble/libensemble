@@ -475,7 +475,7 @@ class LibeSpecs(BaseModel):
 
     nworkers: int | None = 0
     """Number of workers in ``"local"`` or ``"threads"`` mode. In :ref:`gc_only_mode`,
-    this limits outstanding remote tasks instead. Zero or ``None`` means one in that mode.
+    this limits outstanding remote tasks instead.
     """
 
     gen_on_worker: bool = False
@@ -627,7 +627,7 @@ class LibeSpecs(BaseModel):
 
     cache_long_sims: bool | None = False
     """
-    Cache simulation results with runtimes >1s to disk. Subsequent runs with an
+    Cache simulation results that exceed ``cache_min_runtime`` to disk. Subsequent runs with an
     identical configuration (specs, callable code and state, VOCS, H0) will access this cache.
 
     Upon the generator creating points already in the cache, those points will be skipped from
@@ -636,6 +636,12 @@ class LibeSpecs(BaseModel):
 
     The cache is saved in ``cache_dir``.  When ``cache_name`` is ``None``, the filename is
     automatically derived from a SHA-256 hash of the full ensemble configuration.
+    """
+
+    cache_min_runtime: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Only add results whose elapsed time strictly exceeds this many seconds.
+    In Globus Compute mode, this includes queueing and result transfer time.
+    Changing this threshold does not invalidate existing cache entries.
     """
 
     cache_tolerances: dict[str, float] = Field(default_factory=dict)

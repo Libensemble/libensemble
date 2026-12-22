@@ -234,6 +234,7 @@ class Manager:
                 self.libE_specs.get("cache_name"),
                 self.libE_specs.get("cache_dir"),
                 spec_hash=self.libE_specs.get("_spec_hash"),
+                min_runtime=self.libE_specs.get("cache_min_runtime", 1.0),
             )
         self.from_cache: Any = None
         self.cache_hit = False
@@ -944,6 +945,23 @@ class Manager:
         self._gc_futures: dict[concurrent.futures.Future, tuple[npt.NDArray, int, dict]] = {}
         self._gc_failed = False
 
+    def _gc_cached_batch(self, rows: npt.NDArray, dtype: np.dtype) -> npt.NDArray | None:
+        if not self.hist.cache_set or not dtype.names:
+            return None
+
+        cache = self.hist.get_shelved_sims()
+        output_fields = [name for name, *_ in self.sim_specs["out"]]
+        if not output_fields or not set((*dtype.names, *output_fields)).issubset(cache.dtype.names):
+            return None
+
+        matches = []
+        for row in rows:
+            match = self._find_cache_match(row, cache, dtype)
+            if match < 0:
+                return None
+            matches.append(match)
+        return cache[output_fields][matches]
+
     def _gc_submit(self, work: dict, w: int, persis_info: dict) -> None:
         info = work["libE_info"]
         if w == 0 or info.get("persistent") or info.get("active_recv"):
@@ -962,6 +980,11 @@ class Manager:
         p_info = work.get("persis_info") or {}
         args = (calc_in, p_info, self.sim_specs, libE_info)[: self._gc_nparams]
         self._update_state_on_alloc({**work, "libE_info": libE_info}, w)
+        cached = self._gc_cached_batch(rows, calc_in.dtype)
+        if cached is not None:
+            logger.debug("Globus Compute cache hit for history rows %s", rows)
+            self._gc_record_result(persis_info, rows, w, cached, {}, CACHE_RETRIEVE)
+            return
         try:
             future = self._gc_executor.submit_to_registered_function(self._gc_fid, args=args)
         except Exception as exc:
@@ -994,7 +1017,13 @@ class Manager:
                 "calc_type": EVAL_SIM_TAG,
                 "calc_status": status,
                 "calc_out": out,
-                "libE_info": {"H_rows": rows},
+                "libE_info": {
+                    "H_rows": rows,
+                    "cache_result": status == WORKER_DONE
+                    and bool(self.sim_specs["out"])
+                    and out is not None
+                    and all(name in out.dtype.names for name, *_ in self.sim_specs["out"]),
+                },
                 "persis_info": p_info,
             },
             w,
@@ -1114,6 +1143,7 @@ class Manager:
                     else:
                         time.sleep(0.001)
         finally:
+            self.hist.save_cache()
             result = self._finish_shutdown(persis_info, exit_flag)
         return result
 
