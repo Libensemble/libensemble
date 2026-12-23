@@ -1,7 +1,15 @@
 .. include:: ../README.rst
     :start-after: after_badges_rst_tag
+    :end-before: before_script_creator_tag
 
-See the :doc:`tutorial<tutorials/local_sine_tutorial>` for a step-by-step beginners guide.
+.. include:: ../README.rst
+    :start-after: after_script_creator_tag
+    :end-before: before_colab_tag
+
+.. include:: ../README.rst
+    :start-after: after_colab_tag
+
+See the :doc:`tutorial<tutorials/local_sine_tutorial/local_sine_tutorial>` for a step-by-step beginners guide.
 
 See the `user guide`_ for more information.
 
@@ -46,11 +54,11 @@ See the `user guide`_ for more information.
 .. _ECNoise: https://www.mcs.anl.gov/~wild/cnoise/
 .. _IPAC manuscript: https://doi.org/10.18429/JACoW-ICAP2018-SAPAF03
 .. _NLopt: https://nlopt.readthedocs.io/en/latest/
-.. _OPAL: http://amas.web.psi.ch/docs/opal/opal_user_guide-1.6.0.pdf
-.. _PETSc/TAO: http://www.mcs.anl.gov/petsc
+.. _OPAL: https://opalx-project.github.io/
+.. _PETSc/TAO: https://www.mcs.anl.gov/petsc/
 .. _scipy.optimize: https://docs.scipy.org/doc/scipy/reference/optimize.html
 .. _Surmise: https://surmise.readthedocs.io/en/latest/index.html
 .. _Tasmanian: https://github.com/ORNL/Tasmanian
 .. _user guide: https://libensemble.readthedocs.io/en/latest/programming_libE.html
-.. _VTMOP: https://github.com/Libensemble/libe-community-examples#vtmop
+.. _VTMOP: https://libensemble.readthedocs.io/projects/libe-community-examples/en/latest/generators.html#vtmop-link
 .. _WarpX: https://warpx.readthedocs.io/en/latest/

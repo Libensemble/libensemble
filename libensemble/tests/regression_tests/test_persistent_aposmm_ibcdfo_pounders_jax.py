@@ -23,23 +23,26 @@ doing the simulation evaluations.
 # Do not change these lines - they are parsed by run-tests.sh
 # TESTSUITE_COMMS: local mpi
 # TESTSUITE_NPROCS: 3
+# TESTSUITE_EXTRA: true
+# TESTSUITE_TIER: external
+# TESTSUITE_FEATURES: external ibcdfo pounders real-launch
 
 import multiprocessing
 import sys
 
-import libensemble.gen_funcs
 import numpy as np
+
+import libensemble.gen_funcs
 from libensemble.libE import libE
 
 libensemble.gen_funcs.rc.aposmm_optimizers = "ibcdfo_pounders"
 
 from libensemble.alloc_funcs.persistent_aposmm_alloc import persistent_aposmm_alloc as alloc_f
 from libensemble.gen_funcs.persistent_aposmm import aposmm as gen_f
-from libensemble.tools import add_unique_random_streams, parse_args, save_libE_output
+from libensemble.tools import parse_args, save_libE_output
 
 try:
     import ibcdfo  # noqa: F401
-
     from declare_hfun_and_combine_model_with_jax import combinemodels_jax, hfun
 
 except ModuleNotFoundError:
@@ -119,16 +122,14 @@ if __name__ == "__main__":
 
     alloc_specs = {"alloc_f": alloc_f}
 
-    persis_info = add_unique_random_streams({}, nworkers + 1)
-
-    exit_criteria = {"sim_max": 500}
+    exit_criteria = {"sim_max": 500, "wallclock_max": 300}
 
     # Perform the run
-    H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, persis_info, alloc_specs, libE_specs)
+    H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, alloc_specs=alloc_specs, libE_specs=libE_specs)
 
     if is_manager:
         print(H[["x", "f", "local_min"]])
-        assert persis_info[1].get("run_order"), "Run_order should have been given back"
+        assert persis_info[0].get("run_order"), "Run_order should have been given back"
         assert flag == 0
 
         save_libE_output(H, persis_info, __file__, nworkers)

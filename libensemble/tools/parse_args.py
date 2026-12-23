@@ -10,16 +10,10 @@ parser.add_argument(
     "--comms",
     type=str,
     nargs="?",
-    choices=["local", "threads", "tcp", "ssh", "client", "mpi"],
+    choices=["local", "threads", "mpi"],
     help="Type of communicator",
 )
 parser.add_argument("-n", "--nworkers", type=int, nargs="?", help="Number of local forked processes")
-parser.add_argument(
-    "--nsim_workers",
-    type=int,
-    nargs="?",
-    help="Number of workers for sims. 1+ unresourced workers for a persistent generator will be added",
-)
 parser.add_argument("--nresource_sets", type=int, nargs="?", help="Number of resource sets")
 parser.add_argument("--workers", type=str, nargs="+", help="List of worker nodes")
 parser.add_argument("--workerID", type=int, nargs="?", help="Client worker ID")
@@ -30,13 +24,6 @@ parser.add_argument(
     "--worker_python", type=str, nargs="?", default=sys.executable, help="Python version on remote client"
 )
 parser.add_argument("--tester_args", type=str, nargs="*", help="Additional arguments for use by specific testers")
-
-
-def _get_zrw(nworkers, nsim_workers):
-    """Determine zero resource workers from workers and sim workers"""
-    ngen_workers = nworkers - nsim_workers
-    assert ngen_workers > 0, "nsim_workers cannot be greater than number of workers"
-    return [i for i in range(1, ngen_workers + 1)]
 
 
 def mpi_init(mpi_comm):
@@ -61,12 +48,6 @@ def _mpi_parse_args(args):
     if args.nresource_sets is not None:
         libE_specs["num_resource_sets"] = args.nresource_sets
 
-    # Convenience option which sets other libE_specs options.
-    nsim_workers = args.nsim_workers
-    if nsim_workers is not None:
-        # libE_specs["zero_resource_workers"] = _get_zrw(nworkers, nsim_workers)
-        libE_specs["num_resource_sets"] = libE_specs.get("num_resource_sets", nsim_workers)
-
     return nworkers, is_manager, libE_specs, args.tester_args
 
 
@@ -78,86 +59,15 @@ def _local_parse_args(args):
     if args.nresource_sets is not None:
         libE_specs["num_resource_sets"] = args.nresource_sets
 
-    # Convenience option which sets other libE_specs options.
-    nsim_workers = args.nsim_workers
-    if nsim_workers is not None:
-        nworkers = nworkers or nsim_workers + 1
-        # libE_specs["zero_resource_workers"] = _get_zrw(nworkers, nsim_workers)
-        libE_specs["num_resource_sets"] = libE_specs.get("num_resource_sets", nsim_workers)
-
     nworkers = nworkers or 4
     libE_specs["nworkers"] = nworkers
 
     return nworkers, True, libE_specs, args.tester_args
 
 
-def _tcp_parse_args(args):
-    """Parses arguments for local TCP connections"""
-    nworkers = args.nworkers or 4
-    cmd = [
-        sys.executable,
-        sys.argv[0],
-        "--comms",
-        "client",
-        "--server",
-        "{manager_ip}",
-        "{manager_port}",
-        "{authkey}",
-        "--workerID",
-        "{workerID}",
-        "--nworkers",
-        str(nworkers),
-    ]
-    libE_specs = {"nworkers": nworkers, "worker_cmd": cmd, "comms": "tcp"}
-    return nworkers, True, libE_specs, args.tester_args
-
-
-def _ssh_parse_args(args):
-    """Parses arguments for SSH with reverse tunnel."""
-    nworkers = len(args.workers)
-    worker_pwd = args.worker_pwd or os.getcwd()
-    script_dir, script_name = os.path.split(sys.argv[0])
-    worker_script_name = os.path.join(worker_pwd, script_name)
-    ssh = ["ssh", "-R", "{tunnel_port}:localhost:{manager_port}", "{worker_ip}"]
-    cmd = [
-        args.worker_python,
-        worker_script_name,
-        "--comms",
-        "client",
-        "--server",
-        "localhost",
-        "{tunnel_port}",
-        "{authkey}",
-        "--workerID",
-        "{workerID}",
-        "--nworkers",
-        str(nworkers),
-    ]
-    cmd = " ".join(cmd)
-    cmd = f"( cd {worker_pwd} ; {cmd} )"
-    ssh.append(cmd)
-    libE_specs = {"workers": args.workers, "worker_cmd": ssh, "ip": "localhost", "comms": "tcp"}
-    return nworkers, True, libE_specs, args.tester_args
-
-
-def _client_parse_args(args):
-    """Parses arguments for a TCP client."""
-    nworkers = args.nworkers or 4
-    ip, port, authkey = args.server
-    libE_specs = {
-        "ip": ip,
-        "port": int(port),
-        "authkey": authkey,
-        "workerID": args.workerID,
-        "nworkers": nworkers,
-        "comms": "tcp",
-    }
-    return nworkers, False, libE_specs, args.tester_args
-
-
-def parse_args():
+def parse_args(*, globus_compute=False, nworkers=None):
     """
-    Parses command-line arguments. Use in calling script.
+    Parses command-line arguments.
 
     .. code-block:: python
 
@@ -179,9 +89,8 @@ def parse_args():
 
     Usage::
 
-        usage: test_... [-h] [--comms [{local, tcp, ssh, client, mpi}]]
+        usage: test_... [-h] [--comms [{local, threads, mpi}]]
                         [--nworkers [NWORKERS]] [--workers WORKERS [WORKERS ...]]
-                        [--nsim_workers [NSIM_WORKERS]]
                         [--nresource_sets [NRESOURCE_SETS]]
                         [--workerID [WORKERID]] [--server SERVER SERVER SERVER]
                         [--pwd [PWD]] [--worker_pwd [WORKER_PWD]]
@@ -193,18 +102,11 @@ def parse_args():
         the manager, and the rest are workers.
 
         --comms,          Communications medium for manager and workers.
-                          Default is 'local' if --nworkers is provided, otherwise  'mpi'.
-        --nworkers/-n,    (For 'local' or 'tcp' comms) Set number of workers.
+                          Default is 'local' if --nworkers is provided, otherwise 'mpi'.
+        --nworkers/-n,    (For 'local' or 'threads' comms) Set number of workers.
         --nresource_sets, Explicitly set the number of resource sets. This sets
                           libE_specs["num_resource_sets"]. By default, resources will be
-                          divided by workers (excluding zero_resource_workers).
-        --nsim_workers,   (For 'local" or 'mpi' comms) A convenience option for cases with
-                          persistent generators - sets the number of simulation workers.
-                          If used with no other criteria, one additional worker for running a
-                          generator will be added, and the number of resource sets will be assigned
-                          the given value. If '--nworkers' has also been specified, will generate
-                          enough additional workers to match the other criteria. If '--nresource_sets'
-                          is also specified, will not override resource sets.
+                          divided by workers.
 
         Example command lines:
 
@@ -212,9 +114,6 @@ def parse_args():
         $ python calling_script --comms local --nworkers 4
         $ python calling_script --nworkers 4
         $ python calling_script -n 4
-
-        Run with 'local' comms and 5 workers - one gen worker (no resources), and 4 sim workers.
-        $ python calling_script --comms local --nsim_workers 4
 
         Run with 'local' comms with 4 workers and 8 resource sets. The extra resource sets will
         be used for larger simulations (using variable resource assignment).
@@ -234,10 +133,16 @@ def parse_args():
 
     libE_specs: :obj:`dict`
         Settings and specifications for libEnsemble
-        :doc:`(example)<data_structures/libE_specs>`
+        :doc:`(example)<data_structures/libE_specs/libE_specs>`
 
     """
     args, misc_args = parser.parse_known_args(sys.argv[1:])
+
+    if globus_compute:
+        if args.pwd is not None:
+            os.chdir(args.pwd)
+        count = args.nworkers if args.nworkers is not None else nworkers
+        return count or 1, True, {"comms": "local", "nworkers": count}, misc_args
 
     # Assume local if nworkers is set.
     if args.comms is None:
@@ -248,9 +153,6 @@ def parse_args():
         "mpi": _mpi_parse_args,
         "local": _local_parse_args,
         "threads": _local_parse_args,
-        "tcp": _tcp_parse_args,
-        "ssh": _ssh_parse_args,
-        "client": _client_parse_args,
     }
     if args.pwd is not None:
         os.chdir(args.pwd)

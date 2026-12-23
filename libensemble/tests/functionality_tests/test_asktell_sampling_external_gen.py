@@ -6,27 +6,28 @@ using external gest_api compatible generators.
 Execute via one of the following commands (e.g. 3 workers):
    mpiexec -np 4 python test_asktell_sampling_external_gen.py
    python test_asktell_sampling_external_gen.py --nworkers 3 --comms local
-   python test_asktell_sampling_external_gen.py --nworkers 3 --comms tcp
+   python test_asktell_sampling_external_gen.py --nworkers 3 --comms threads
 
 The number of concurrent evaluations of the objective function will be 3.
 """
 
 # Do not change these lines - they are parsed by run-tests.sh
 # TESTSUITE_COMMS: mpi local
-# TESTSUITE_NPROCS: 2 4
+# TESTSUITE_NPROCS: 4
 
 import numpy as np
 from gest_api.vocs import VOCS
 
-# from gest_api.vocs import ContinuousVariable
-
-# Import libEnsemble items for this test
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
+from libensemble import Ensemble
 
 # from libensemble.gen_classes.external.sampling import UniformSampleArray
 from libensemble.gen_classes.external.sampling import UniformSample
-from libensemble import Ensemble
-from libensemble.specs import GenSpecs, SimSpecs, AllocSpecs, ExitCriteria, LibeSpecs
+from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
+
+# Import libEnsemble items for this test
+
+
+# from gest_api.vocs import ContinuousVariable
 
 
 def sim_f_array(In):
@@ -43,7 +44,7 @@ def sim_f_scalar(In):
 
 if __name__ == "__main__":
 
-    libE_specs = LibeSpecs(gen_on_manager=True)
+    libE_specs = LibeSpecs()
 
     for test in range(1):  # 2
 
@@ -74,20 +75,14 @@ if __name__ == "__main__":
             vocs=vocs,
         )
 
-        alloc_specs = AllocSpecs(alloc_f=alloc_f)
-        exit_criteria = ExitCriteria(gen_max=201)
-
         ensemble = Ensemble(
             parse_args=True,
             sim_specs=sim_specs,
             gen_specs=gen_specs,
-            exit_criteria=exit_criteria,
-            alloc_specs=alloc_specs,
             libE_specs=libE_specs,
         )
 
-        ensemble.add_random_streams()
-        ensemble.run()
+        ensemble.run(gen_max=201)
 
         if ensemble.is_manager:
             print(ensemble.H[["sim_id", "x0", "x1", "f"]][:10])

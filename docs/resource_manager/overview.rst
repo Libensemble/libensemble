@@ -8,11 +8,11 @@ libEnsemble comes with built-in resource management. This entails the
 :ref:`detection of available resources<resource_detection>` (e.g., nodelists,
 core counts, and GPUs), and the allocation of resources to workers.
 
-By default, the provisioned resources are divided by the number of workers.
-libEnsemble's :doc:`MPI Executor<../executor/mpi_executor>` is aware of
-these supplied resources, and if not given any of ``num_nodes``, ``num_procs``,
-or ``procs_per_node`` in the submit function, it will try to use all nodes and
-CPU cores available to the worker.
+By default, the available resources are divided evenly among workers.
+libEnsemble's :doc:`MPI Executor<../executor/ex_index>` is aware of the
+resources assigned to each worker, and if not given any of ``num_nodes``,
+``num_procs``, or ``procs_per_node`` in the submit call, it will use all nodes
+and CPU cores available to that worker.
 
 Detected resources can be overridden using the ``libE_specs`` option
 :ref:`resource_info<resource_info>`.
@@ -20,145 +20,142 @@ Detected resources can be overridden using the ``libE_specs`` option
 Variable resource assignment
 ----------------------------
 
-.. note::
-    As of **version 0.10.0**, the concept of resource sets is not needed. The generator
-    can use special ``gen_specs["out"]`` fields of ``num_procs`` and ``num_gpus`` for each
-    simulation generated. These will be used to assign resources and will be
-    automatically passed through and used by the executor (if no other run configuration
-    is given in the submit line). Furthermore, GPUs will be automatically assigned
-    in the correct way for the given system (including Nvidia, AMD, and Intel GPUs);
-    you do not need to set ``CUDA_VISIBLE_DEVICES`` or equivalent. Example:
-    `test_GPU_variable_resources.py`_
-
-In slightly more detail, the resource manager divides resources into **resource sets**.
-One resource set is the smallest unit of resources that can be assigned (and
-dynamically reassigned) to workers. By default, the provisioned resources are
-divided by the number of workers (excluding any workers given in the
-``zero_resource_workers`` :class:`libE_specs<libensemble.specs.LibeSpecs>` option).
-However, it can also be set directly by the ``num_resource_sets``
-:class:`libE_specs<libensemble.specs.LibeSpecs>` option. If the latter is set, the
-dynamic resource assignment algorithm will always be used.
-
-If there are more resource sets than nodes, then the resource sets on each node
-will be given a slot number, enumerated from zero. For example, if there are three
-slots on a node, they will have slot numbers 0, 1, and 2.
-
-The resource manager will not split a resource set over nodes, rather the resource
-sets on each node will be the integer division of resource sets over nodes, with
-the remainder dealt out from the first node. Even breakdowns are generally
-preferable, however.
-
-For example, say a given system has four GPUs per node, and the user has run
-libEnsemble on two nodes, with eight workers. The default division of resources
-would be:
-
-.. _rsets-diagram:
-
-.. image:: ../images/variable_resources1.png
-
-Variable Size simulations
-^^^^^^^^^^^^^^^^^^^^^^^^^
-
-A dynamic assignment of resources to simulation workers can be achieved by the
-convention of using a field in the history array called ``resource_sets``. While
-this is technically a user space field, the allocation functions are set up to
-read this field, check available resources, and assign resource sets to workers,
-along with the work request (simulation).
-
-In the calling script, use a ``gen_specs["out"]`` field called ``resource_sets``:
+Simulations often need different amounts of resources. The generator can
+request processors and GPUs for each simulation by including ``num_procs``
+and/or ``num_gpus`` in its output fields:
 
 .. code-block:: python
-    :emphasize-lines: 6
+    :emphasize-lines: 6-7
 
     gen_specs = {
         "gen_f": gen_f,
         "in": ["sim_id"],
         "out": [
             ("priority", float),
-            ("resource_sets", int),
+            ("num_procs", int),
+            ("num_gpus", int),
             ("x", float, n),
         ],
     }
 
-For an example calling script, see the regression test
-`test_persistent_sampling_CUDA_variable_resources.py`_
-
-In the generator, the ``resource_sets`` field must be set to a value for each point
-(simulation) generated (if it is not set, it will have the initialized value of zero,
-and supply zero resources).
+The generator then sets these values for every point it produces:
 
 .. code-block:: python
-    :emphasize-lines: 4
+    :emphasize-lines: 4-5
 
     H_o = np.zeros(b, dtype=gen_specs["out"])
-    for i in range(0, b):
-        H_o["x"][i] = x[b]
-        H_o["resource_sets"][i] = sim_size[b]
+    for i in range(b):
+        H_o["x"][i] = x[i]
+        H_o["num_procs"][i] = procs[i]
+        H_o["num_gpus"][i] = gpus[i]
 
-For an example generator, see the *uniform_sample*
-function in `persistent_sampling_var_resources.py`_
+Values are initialized to zero, so set each field for every point. If
+``num_procs`` is included but left at zero, that simulation is given no
+resources.
 
-When the allocation function assigns the points to workers for evaluation, it
-will check if the requested number of resource sets are available for each point
-to evaluate. If they are not available, then the evaluation will not be given to
-a worker until enough resources become available. This functionality is built
-into the supplied allocation functions and generally requires no modification
-from the user.
+The allocation function checks whether the requested resources are free
+before giving a simulation to a worker. If not, the simulation waits until
+enough resources become available. This is built into the supplied allocation
+functions and generally requires no modification.
 
-.. image:: ../images/variable_resources2.png
+The nodes assigned to each simulation are chosen by the libEnsemble
+:doc:`built-in scheduler<scheduler_module>`, although an alternative scheduler
+can be provided via the :doc:`allocation function<../function_guides/allocator>`.
+The scheduler prefers to fit each simulation onto a single node and uses even
+splits across nodes when more than one node is needed.
 
-.. image:: ../images/variable_resources3.png
-
-The particular nodes and slots assigned to each worker will be determined by the
-libEnsemble :doc:`built-in scheduler<scheduler_module>`, although users can provide
-an alternative scheduler via the :doc:`allocation function<../function_guides/allocator>`.
-In short, the scheduler will prefer fitting simulations onto a node, and using
-even splits across nodes, if necessary.
+The requested values are passed to the MPI Executor automatically, so they do
+not need to be included in ``sim_specs["in"]`` or the submit call. GPUs are
+assigned in the correct way for the given system (including Nvidia, AMD, and
+Intel GPUs); you do not need to set ``CUDA_VISIBLE_DEVICES`` or equivalent.
+See the :ref:`forces_gpu tutorial<var-resources-gpu>` and
+`test_GPU_variable_resources.py`_ for complete examples.
 
 Accessing resources from the simulation function
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-In the user's simulation function, the resources supplied to the worker can be
-:doc:`interrogated directly via the resources class attribute<worker_resources>`.
-libEnsemble's executors (e.g., the :doc:`MPI Executor<../executor/mpi_executor>`) are
-aware of these supplied resources, and if not given any of ``num_nodes``, ``num_procs``,
-or ``procs_per_node`` in the submit function, it will try to use all nodes and CPU
-cores available.
-
-`var_resources.py`_ has two examples of how resource information for the worker may be
-accessed in the sim function (*multi_points_with_variable_resources* and
-*CUDA_variable_resources*).
-
-For example, in *CUDA_variable_resources*, the environment variable
-``CUDA_VISIBLE_DEVICES`` is set to slots:
+Most simulation functions do not need to inspect their resources; submitting
+through the executor is sufficient. For custom launch logic, the resources
+supplied to the worker can be
+:doc:`interrogated directly via the resources class attribute<worker_resources>`:
 
 .. code-block:: python
-    :emphasize-lines: 2
+
+    from libensemble.resources.resources import Resources
 
     resources = Resources.resources.worker_resources
-    resources.set_env_to_slots("CUDA_VISIBLE_DEVICES")  # Use convenience function.
     num_nodes = resources.local_node_count
-    cores_per_node = resources.slot_count  # One CPU per GPU
+    slots_per_node = resources.slot_count
+    resources.set_env_to_slots("CUDA_VISIBLE_DEVICES")
 
-In the figure above, this would result in worker one setting::
+Slots are the partitions of a node assigned to this worker, numbered from
+zero. ``set_env_to_slots`` sets the given environment variable to the assigned
+slot numbers (``HIP_VISIBLE_DEVICES`` or ``ROCR_VISIBLE_DEVICES`` can be used on
+AMD systems).
 
-    export CUDA_VISIBLE_DEVICES=0,1
+`var_resources.py`_ has further examples (``multi_points_with_variable_resources``
+and ``CUDA_variable_resources``).
 
-while worker five would set::
+Varying generator resources
+^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-    export CUDA_VISIBLE_DEVICES=2,3
+By default, generators are not allocated resources. Fixed resources for the
+generator can be set using the ``libE_specs`` options ``gen_num_procs`` and
+``gen_num_gpus``. If only ``gen_num_gpus`` is set, the number of processors
+will be set to match.
 
-.. note::
-    If the user sets the number of resource sets directly using the ``num_resource_sets``
-    :class:`libE_specs<libensemble.specs.LibeSpecs>` option, then the dynamic resource
-    assignment algorithm will always be used. If ``resource_sets`` is not a field in ``H``,
-    then each worker will use one resource set.
+To vary generator resources, set ``gen_num_procs`` and ``gen_num_gpus`` in
+``persis_info`` in the allocation function before calling the ``gen_work``
+support function. Persistent workers keep their resources until they leave
+the persistent state.
 
-Resource Scheduler Options
+.. _legacy-resource-sets:
+
+Legacy: resource sets
+-----------------------
+
+Internally, the resource manager divides resources into **resource sets**,
+the smallest unit that can be assigned (and dynamically reassigned) to
+workers. By default, there is one resource set per worker. A ``num_procs`` or
+``num_gpus`` request is rounded up to a whole number of resource sets.
+
+.. _rsets-diagram:
+
+Each resource set is either part of one node or one or more whole nodes. When
+there are more resource sets than nodes, each node holds an equal share of them
+(any remainder goes to the first nodes), numbered by **slot** from zero. When
+there are fewer resource sets than nodes, each resource set covers one or more
+whole nodes, and is slot zero on each.
+
+The resource set IDs given to each worker can be shown in ``libE_stats.txt`` by
+setting ``libE_specs["stats_fmt"] = {"show_resource_sets": True}``.
+
+Setting the number of resource sets
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+
+The ``num_resource_sets`` :class:`libE_specs<libensemble.specs.LibeSpecs>`
+option sets the number of resource sets directly. If set, dynamic resource
+assignment is always used. Example cases:
+
+* **A worker runs the generator** (``gen_on_worker=True``) and simulations do
+  not request resources. That worker would otherwise hold an equal share. Set
+  ``num_resource_sets`` to the number of simulation workers.
+
+* **Finer granularity**. Requests are rounded up to whole resource sets, so
+  with few workers each set is large. Setting more resource sets than workers
+  allows requests to be matched more closely and the spare resources to be used
+  by larger simulations. For example, ``--nworkers 5 --nresource_sets 8`` on the
+  command line (see :meth:`parse_args<tools.parse_args>`).
+
+The generator's resources may also be given as a number of resource sets with
+``persis_info["gen_resources"]``. When resource sets are larger than one GPU,
+the ``multiplier`` argument of ``set_env_to_slots`` maps slots to devices.
+
+Resource scheduler options
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 The following options are available for the :doc:`built-in scheduler<scheduler_module>`
-and can be set by a dictionary supplied via ``libE_specs["scheduler_opts"]``
+and can be set via ``libE_specs["scheduler_opts"]``:
 
  **split2fit** [boolean]
     Try to split resource sets across more nodes if space is not currently
@@ -169,116 +166,162 @@ and can be set by a dictionary supplied via ``libE_specs["scheduler_opts"]``
  **match_slots** [boolean]:
     When splitting resource sets across multiple nodes, slot IDs must match.
     Useful if setting an environment variable such as ``CUDA_VISIBLE_DEVICES``
-    to specific slot counts, which should match over multiple nodes.
+    to specific slot numbers, which should match over multiple nodes.
     Default: True
 
-In the following example, assume the next simulation requires **four** resource
-sets. This could fit on one node if all slots were free, but only two are free on each
-node.
-
-.. image:: ../images/variable_resources_sched_opts.png
-
-``split2fit`` allows the two resource sets to be used on each node. However, the task
-will not be scheduled unless ``match_slots`` is set to *False*:
+For example, if the next simulation requires four resource sets, and two
+nodes each have two free slots but with different slot numbers, ``split2fit``
+allows two to be used on each node. However, the simulation will not be
+scheduled unless ``match_slots`` is ``False``:
 
 .. code-block:: python
 
     libE_specs["scheduler_opts"] = {"match_slots": False}
 
-This is only recommended if not enumerating resources to slot IDs (e.g., via ``CUDA_VISIBLE_DEVICES``).
+This is only recommended if not mapping slots to devices (e.g., via
+``CUDA_VISIBLE_DEVICES``). If six resource sets were requested on nodes
+holding four each, they would be split three per node even if ``split2fit``
+is ``False``, as this could otherwise never be scheduled.
 
-Note that if six resource sets were requested, then they would be split three per node, even
-if ``split2fit`` is *False*, as this could otherwise never be scheduled.
+ **gpu_packing** [str]:
+    Where to place tasks that use part of a GPU when
+    :ref:`GPU sharing<gpu-sharing>` is enabled. ``"pack"`` fills partly used GPUs
+    and nodes first, keeping whole GPUs free for larger tasks. ``"spread"``
+    prefers the least used GPUs and nodes, giving tasks more room.
+    Default: ``"pack"``
 
-Varying generator resources
-^^^^^^^^^^^^^^^^^^^^^^^^^^^
+.. _gpu-sharing:
 
-By default, generators are not allocated resources in dynamic mode. Fixed resources
-for the generator can be set using the *libE_specs* options
-``gen_num_procs`` and ``gen_num_gpus``, which take integer values.
-If only ``gen_num_gpus`` is set, then the number of processors will be set to match.
+Sharing GPUs between tasks
+--------------------------
 
-To vary generator resources, ``persis_info`` settings can be used in allocation
-functions before calling the ``gen_work`` support function. This takes the
-same options (``gen_num_procs`` and ``gen_num_gpus``).
+Some simulations need only part of a GPU. ``gpu_sharing_factor`` lets several such
+tasks run on the same GPU at once, so a node's GPUs can serve more concurrent
+simulations.
 
-Alternatively, the setting ``persis_info["gen_resources"]`` can also be set to
-a number of resource sets.
+Set the number of tasks that may share each GPU, and have the generator request
+fractional GPUs through the ``num_gpus`` field:
 
-Note that persistent workers maintain their resources until they come out of a
-persistent state.
+.. code-block:: python
+    :emphasize-lines: 2, 5
 
-Example scenarios
------------------
+    ensemble.libE_specs = LibeSpecs(
+        gpu_sharing_factor=2,  # Up to two tasks per GPU
+    )
 
-Persistent generator
-^^^^^^^^^^^^^^^^^^^^
+    ensemble.gen_specs = GenSpecs(outputs=[("x", float, 2), ("num_gpus", float)], ...)
 
-You have *one* persistent generator and want *eight* workers to run concurrent
-simulations. In this case you can run with *nine* workers.
-
-Either explicitly set eight resource sets (recommended):
+with the generator setting, for example:
 
 .. code-block:: python
 
-    libE_specs["num_resource_sets"] = 8
+    H_o["num_gpus"] = [0.5, 1.0, 1.5, 2.0]
 
-Or if the generator should always be the same worker, use one zero-resource worker:
+GPUs are assigned and ``CUDA_VISIBLE_DEVICES`` (or equivalent) is set automatically,
+as with whole-GPU requests. There is no need to set ``num_resource_sets``.
+
+What tasks can request
+^^^^^^^^^^^^^^^^^^^^^^
+
+The sharing factor sets the step size of GPU requests. Requests are rounded up to
+the nearest step.
+
+.. list-table::
+    :header-rows: 1
+
+    * - ``gpu_sharing_factor``
+      - Smallest request
+      - Example requests
+    * - 1 (default)
+      - 1 GPU
+      - 1, 2, 4
+    * - 2
+      - 0.5 GPU
+      - 0.5, 1, 1.5, 2
+    * - 4
+      - 0.25 GPU
+      - 0.25, 0.5, 0.75, 1.25
+
+Requests can mix whole and partial GPUs. Each task gets its whole GPUs to itself.
+The fractional part of a request always comes from one GPU, never split across
+several. For example, with ``gpu_sharing_factor=4``, a task requesting ``0.75`` GPUs
+gets three quarters of one GPU, not shares of two or three different GPUs.
+
+With ``gpu_sharing_factor=2``, a task requesting ``1.5`` GPUs gets one GPU to itself
+and half of a second GPU, which it may share with one other task. It sees two GPUs.
+
+Generators can also use a fraction of a GPU, via ``gen_num_gpus``:
 
 .. code-block:: python
 
-    libE_specs["zero_resource_workers"] = [1]
+    ensemble.libE_specs = LibeSpecs(gpu_sharing_factor=4, gen_num_gpus=0.25)
 
-For the second option, an allocation function supporting zero-resource workers must be used.
+Example: a node with four GPUs
+^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Using the two-node example above, the initial worker mapping in this example will be:
+With ``gpu_sharing_factor=2`` on a node with four GPUs, any of these sets of tasks
+can run at once (using the default ``"pack"`` placement, below):
 
-.. image:: ../images/variable_resources_persis_gen1.png
-    :width: 98%
+* Eight tasks requesting ``0.5`` GPUs (two per GPU).
+* Four tasks requesting ``0.5`` GPUs and two requesting ``1`` GPU.
+* Two tasks requesting ``1.5`` GPUs and two requesting ``0.5`` GPUs.
 
-Using large resource sets
+Run with enough workers to cover the concurrency you want. For eight concurrent
+half-GPU tasks per node, use eight workers per node.
+
+Choosing a sharing factor
 ^^^^^^^^^^^^^^^^^^^^^^^^^
 
-Note that resource_sets and slot numbers are based on workers by default. If you
-halved the workers in this example you would have the following (each resource
-set has twice the CPUs and GPUs).
+Tasks sharing a GPU are not isolated: they share its memory and compute. Choose a
+factor so that this many tasks fit in one GPU's memory at once. For example, with
+40 GB GPUs and tasks needing about 8 GB, a factor of up to ``4`` is safe.
 
-.. image:: ../images/variable_resources_larger_rsets1.png
+If your platform provides tools such as NVIDIA MPS for better GPU sharing, they can
+be enabled as usual alongside ``gpu_sharing_factor``.
 
-To set CUDA_VISIBLE_DEVICES to slots in this case, use the  ``multiplier``
-argument in the ``set_env_to_slots`` function:
+Each task's share of CPU cores also gets smaller: libEnsemble divides each node's
+cores between all GPU shares. For example, on a node with 32 cores and four GPUs,
+a factor of ``2`` gives four cores per share.
 
-.. code-block:: python
-    :emphasize-lines: 2
+Placing partial-GPU tasks
+^^^^^^^^^^^^^^^^^^^^^^^^^
 
-    resources = Resources.resources.worker_resources
-    resources.set_env_to_slots("CUDA_VISIBLE_DEVICES", multiplier=2)
-
-Setting more resource sets than workers
-^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
-
-Resource sets can be set to more than the number of corresponding workers. In this
-example there are 5 workers (one for the generator) and 8 resource sets. The additional
-resources will be used for larger simulations.
-
-.. image:: ../images/variable_resources_more_rsets1.png
-    :width: 98%
-
-This could be achieved by setting:
+By default, tasks using part of a GPU are packed onto GPUs that are already partly
+used, keeping whole GPUs free for larger tasks. To instead spread such tasks over
+the least used GPUs and nodes:
 
 .. code-block:: python
 
-    libE_specs["num_resource_sets"] = 8
+    ensemble.libE_specs = LibeSpecs(
+        gpu_sharing_factor=2,
+        scheduler_opts={"gpu_packing": "spread"},
+    )
 
-and running on 5 workers.
+Use ``"pack"`` (the default) when tasks of different sizes are mixed. With
+``"spread"``, four half-GPU tasks on a four-GPU node take one share of every GPU,
+so a following task requesting a whole GPU must wait. Use ``"spread"`` when tasks
+are all the same size, or when they compete for memory or bandwidth and should be
+kept apart.
 
-Also, this can be set on the command line as a convenience.
+Resource sets and errors
+^^^^^^^^^^^^^^^^^^^^^^^^
 
-.. code-block:: bash
+When ``gpu_sharing_factor`` is greater than 1 and ``num_resource_sets`` is not set,
+libEnsemble uses one resource set per GPU share and logs a message such as::
 
-    python run_ensemble.py --nworkers 5 --nresource_sets 8
+    gpu_sharing_factor=2: num_resource_sets defaulting to 16 (2 node(s) x 4 GPUs x 2 shares)
 
-.. _persistent_sampling_var_resources.py: https://github.com/Libensemble/libensemble/blob/develop/libensemble/gen_funcs/persistent_sampling_var_resources.py
+If you do set ``num_resource_sets``, it must provide at least one resource set per
+GPU share on each node (for example, at least ``16`` in the case above). Fewer
+raises an error. More is allowed, with the extra resource sets having no GPUs.
+
+An error is also raised if the factor would leave a resource set with no CPU cores.
+
+libEnsemble warns at startup if ``gpu_sharing_factor`` is set but tasks do not
+request GPUs, or if no GPUs are detected.
+
+For an example, see `test_GPU_sharing_variable_resources.py`_.
+
+.. _test_GPU_sharing_variable_resources.py: https://github.com/Libensemble/libensemble/blob/develop/libensemble/tests/regression_tests/test_GPU_sharing_variable_resources.py
 .. _test_GPU_variable_resources.py: https://github.com/Libensemble/libensemble/blob/develop/libensemble/tests/regression_tests/test_GPU_variable_resources.py
-.. _test_persistent_sampling_CUDA_variable_resources.py: https://github.com/Libensemble/libensemble/blob/develop/libensemble/tests/functionality_tests/test_persistent_sampling_CUDA_variable_resources.py
 .. _var_resources.py: https://github.com/Libensemble/libensemble/blob/develop/libensemble/sim_funcs/var_resources.py

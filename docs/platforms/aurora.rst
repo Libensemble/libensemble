@@ -27,7 +27,7 @@ To obtain libEnsemble::
 
     pip install libensemble
 
-See :doc:`here<../advanced_installation>` for more information on advanced
+See :doc:`here<../advanced_installation/advanced_installation>` for more information on advanced
 options for installing libEnsemble, including using Spack.
 
 Example
@@ -51,13 +51,13 @@ Now go to forces_gpu directory::
     cd ../forces_gpu
 
 To make use of all available GPUs, open **run_libe_forces.py** and adjust
-the ``exit_criteria`` to perform more simulations. The following will run two
-simulations for each worker:
+``sim_max`` to perform more simulations. For example, this runs two simulations
+per worker:
 
 .. code-block:: python
 
-    # Instruct libEnsemble to exit after this many simulations
-    ensemble.exit_criteria = ExitCriteria(sim_max=nsim_workers*2)
+    sim_max = ensemble.nworkers * 2
+    ensemble.run(sim_max=sim_max)
 
 Now grab an interactive session on two nodes (or use the batch script at
 ``../submission_scripts/submit_pbs_aurora.sh``)::
@@ -105,7 +105,6 @@ to the ``libE_specs`` block in **run_libe_forces.py**:
 .. code-block:: python
 
     ensemble.libE_specs = LibeSpecs(
-        num_resource_sets=nsim_workers,
         sim_dirs_make=True,
         use_tiles_as_gpus=True,
     )
@@ -114,26 +113,6 @@ Now you can run again but with twice the workers for running simulations (each
 will use one GPU tile)::
 
     python run_libe_forces.py -n 25
-
-Running generator on the manager
---------------------------------
-
-An alternative is to run the generator on a thread on the manager. The
-number of workers can then be set to the number of simulation workers.
-
-Change the ``libE_specs`` in **run_libe_forces.py** as follows:
-
-.. code-block:: python
-
-    nsim_workers = ensemble.nworkers
-
-    # Persistent gen does not need resources
-    ensemble.libE_specs = LibeSpecs(
-        gen_on_manager=True,
-
-then we can run with 12 (instead of 13) workers::
-
-    python run_libe_forces.py -n 12
 
 Dynamic resource assignment
 ---------------------------
@@ -155,5 +134,5 @@ exception of different compiler options and numbers of workers (because the
 numbers of GPUs on a node differs).
 
 .. _ALCF: https://www.alcf.anl.gov/
-.. _Aurora: https://www.alcf.anl.gov/support-center/aurorasunspot/getting-started-aurora
-.. _demonstration: https://youtu.be/H2fmbZ6DnVc
+.. _Aurora: https://docs.alcf.anl.gov/aurora/getting-started-on-aurora/
+.. _demonstration: https://www.youtube.com/watch?v=H2fmbZ6DnVc&feature=youtu.be

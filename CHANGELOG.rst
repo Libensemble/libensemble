@@ -8,6 +8,81 @@ GitHub issues are referenced, and can be viewed with hyperlinks on the `github r
 
 .. _`github releases page`: https://github.com/Libensemble/libensemble/releases
 
+Release 2.0.0
+-------------
+
+:Date: January 7, 2027
+
+General Updates:
+
+* Add ``AGENTS.md`` to repository root.
+* Add fractional GPU requests and sharing, with pack and spread placement policies.
+* Add a native ``FluxExecutor``, Flux support in ``MPIExecutor``, and Flux resource detection.
+* Add ``GlobusComputeExecutor`` and manager-side submission of simulations to Globus Compute endpoints.
+* Add optional disk caching for long-running simulations, with configurable input matching tolerances.
+* Add service mode and queue-backed generators for externally submitted evaluations.
+* Add ``PreloadedSampleGenerator`` for evaluating existing samples.
+* Support initial sampling before starting a standardized generator.
+* Rework the standardized APOSMM generator to manage its optimization and normalized coordinates directly.
+* Allow stopping criteria to be passed to ``Ensemble.run()``. Repeated calls continue from previous History; ``Ensemble.reset()`` starts a fresh run.
+
+Breaking changes:
+
+* Generators run on the manager as Worker 0 by default. Set ``gen_on_worker=True`` to run them on a worker. The ``gen_on_manager`` and ``zero_resource_workers`` options are removed.
+* The default allocator is now ``only_persistent_gens`` instead of ``give_sim_work_first``. Select ``give_sim_work_first`` explicitly for non-persistent generators. Default allocator options such as ``async_return`` and ``num_active_gens`` have moved to ``GenSpecs``.
+* Remove TCP/SSH manager-worker communications.
+* Remove ``Ensemble.from_yaml()``, ``from_toml()``, and ``from_json()``.
+* Remove ``Ensemble.add_random_streams()`` and ``add_unique_random_streams()``. Legacy generators can use ``get_rng()`` and ``gen_specs["user"]["gen_seed"]``.
+* Remove the standalone ``exit_criteria`` constructor parameter and ``Ensemble.exit_criteria`` property. Pass stopping criteria to ``Ensemble.run()`` instead; the lower-level ``libE`` API still accepts ``ExitCriteria``.
+* ``Ensemble`` constructor options after ``gen_specs`` are now keyword-only.
+* ``Ensemble.ready()`` now returns a ``(ready, issues)`` tuple rather than a boolean.
+* Remove ``alloc_specs["out"]`` and the ``use_persis_return_gen`` and ``use_persis_return_sim`` options. Final arrays returned by persistent generators and simulators are now incorporated into History.
+* Remove the ``--nsim_workers`` command-line option and the generator-side ``globus_compute_endpoint`` setting.
+
+Deprecations:
+
+* Six legacy allocation functions are deprecated and planned for removal in 2.1. See the allocator guide for replacements and migration guidance.
+
+Examples:
+
+* Add VOCS-based sampling and BoTorch multi-fidelity optimization examples.
+* Add preloaded-sample and queue-driven workflow examples.
+* Add PBS and Slurm CUDA examples for fractional GPU sharing, and a Globus Compute endpoint scaling check.
+* Update examples and tutorials for the 2.0 generator and Ensemble interfaces.
+
+Bug fixes:
+
+* Prevent persistent workers from hanging on shutdown when ``final_gen_send`` has no rows to return.
+* Prevent returned generator data from overwriting protected History fields; ``safe_mode=True`` raises an error instead.
+* Allow path-like application paths in the base executor.
+
+Documentation:
+
+* Reorganize generator and simulator guides around standardized and legacy interfaces, and update resource management and allocator guidance.
+* Add Flux and Globus Compute guides and expand installation guidance for pip, uv, pixi, conda, and Spack.
+* Add a guide to porting workflows to libEnsemble 2.0.
+
+Testing:
+
+* Add test-runner filtering, stable sharding, coverage controls, fail-fast, and timing reports.
+* Reorganize CI and expand coverage for resources, executors, generators, and remote execution.
+
+Dependencies:
+
+* Require Python 3.13 or newer and NumPy 2.3 or newer.
+* Remove PyYAML and tomli from the core dependencies.
+
+:Note:
+
+* Tests were run on Linux and macOS with Python 3.13, 3.14, and 3.15.
+* This release also passed testing on Python 3.12 before the minimum supported version was raised to Python 3.13 to align with Scientific Python SPEC 0.
+* Heterogeneous tests were run on Polaris, Aurora, Swing, and Perlmutter.
+
+:Known Issues:
+
+* See known issues section in the documentation.
+
+
 Release 1.6.1
 --------------
 

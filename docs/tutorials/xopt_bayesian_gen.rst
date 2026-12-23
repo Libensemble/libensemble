@@ -10,7 +10,9 @@ We'll show two approaches:
 1. Using an xopt-style simulator (callable function)
 2. Using a libEnsemble-style simulator function
 
-|Open in Colab|
+.. only:: html
+
+    |Open in Colab|
 
 Imports
 -------
@@ -23,7 +25,7 @@ Imports
 
     from libensemble import Ensemble
     from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
-    from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+    from libensemble.specs import AllocSpecs, GenSpecs, LibeSpecs, SimSpecs
 
 Simulator Function
 ------------------
@@ -50,7 +52,7 @@ Define the VOCS specification and set up the generator.
 
 .. code-block:: python
 
-    libE_specs = LibeSpecs(gen_on_manager=True, nworkers=4)
+    libE_specs = LibeSpecs(nworkers=4)
 
     vocs = VOCS(
         variables={"x1": [0, 1.0], "x2": [0, 10.0]},
@@ -91,19 +93,17 @@ The simulator is a simple callable function that takes a dictionary of inputs an
     )
 
     alloc_specs = AllocSpecs(alloc_f=alloc_f)
-    exit_criteria = ExitCriteria(sim_max=12)
 
-    workflow = Ensemble(
+    ensemble = Ensemble(
         libE_specs=libE_specs,
         sim_specs=sim_specs,
         alloc_specs=alloc_specs,
         gen_specs=gen_specs,
-        exit_criteria=exit_criteria,
     )
 
-    H, _, _ = workflow.run()
+    H, _, _ = ensemble.run(sim_max=12)
 
-    if workflow.is_manager:
+    if ensemble.is_manager:
         print(f"Completed {len(H)} simulations")
         print(H[["x1", "x2", "y1", "c1"]])
         assert np.array_equal(H["y1"], H["x2"])
@@ -151,17 +151,16 @@ Reset generator and change to libEnsemble-style simulator:
         vocs=vocs,
     )
 
-    workflow = Ensemble(
+    ensemble = Ensemble(
         libE_specs=libE_specs,
         sim_specs=sim_specs,
         alloc_specs=alloc_specs,
         gen_specs=gen_specs,
-        exit_criteria=exit_criteria,
     )
 
-    H, _, _ = workflow.run()
+    H, _, _ = ensemble.run(sim_max=12)
 
-    if workflow.is_manager:
+    if ensemble.is_manager:
         print(f"Completed {len(H)} simulations")
         print(H[["x1", "x2", "y1", "c1"]])
         assert np.array_equal(H["y1"], H["x2"])

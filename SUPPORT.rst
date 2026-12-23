@@ -1,9 +1,9 @@
 Support
 -------
 
-Join the libEnsemble mailing list at:
+Open issues on Github at:
 
-* https://lists.mcs.anl.gov/mailman/listinfo/libensemble
+* https://github.com/Libensemble/libensemble/issues
 
 or email questions to:
 

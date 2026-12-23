@@ -24,8 +24,7 @@ from gest_api.vocs import VOCS
 from optimas.generators import GridSamplingGenerator
 
 from libensemble import Ensemble
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
-from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
 
 
 def eval_func(input_params: dict):
@@ -42,7 +41,7 @@ if __name__ == "__main__":
     n = 2
     batch_size = 4
 
-    libE_specs = LibeSpecs(gen_on_manager=True, nworkers=batch_size)
+    libE_specs = LibeSpecs(nworkers=batch_size)
 
     # Create varying parameters.
     lower_bounds = [-3.0, 2.0]
@@ -73,21 +72,16 @@ if __name__ == "__main__":
         vocs=vocs,
     )
 
-    alloc_specs = AllocSpecs(alloc_f=alloc_f)
-    exit_criteria = ExitCriteria(sim_max=n_evals)
-
-    workflow = Ensemble(
+    ensemble = Ensemble(
         libE_specs=libE_specs,
         sim_specs=sim_specs,
-        alloc_specs=alloc_specs,
         gen_specs=gen_specs,
-        exit_criteria=exit_criteria,
     )
 
-    H, _, _ = workflow.run()
+    H, _, _ = ensemble.run(sim_max=n_evals)
 
     # Perform the run
-    if workflow.is_manager:
+    if ensemble.is_manager:
         print(f"Completed {len(H)} simulations")
 
         # Get generated points.

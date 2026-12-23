@@ -8,7 +8,7 @@ PETSc is imported at global level.
 Execute via one of the following commands (e.g., 3 workers):
    mpiexec -np 4 python test_persistent_aposmm_tao_nm.py
    python test_with_app_persistent_aposmm_tao_nm.py --nworkers 3
-   python test_with_app_persistent_aposmm_tao_nm.py --nworkers 3 --comms tcp
+   python test_with_app_persistent_aposmm_tao_nm.py --nworkers 3 --comms threads
 
 When running with the above commands, the number of concurrent evaluations of
 the objective function will be 2, since one of the three workers will be the
@@ -24,6 +24,7 @@ import multiprocessing
 import sys
 
 import numpy as np
+
 from libensemble.alloc_funcs.persistent_aposmm_alloc import persistent_aposmm_alloc as alloc_f
 from libensemble.executors import MPIExecutor
 from libensemble.gen_funcs.persistent_aposmm import aposmm as gen_f
@@ -32,7 +33,7 @@ from libensemble.gen_funcs.persistent_aposmm import aposmm as gen_f
 from libensemble.libE import libE
 from libensemble.sim_funcs import six_hump_camel
 from libensemble.sim_funcs.var_resources import multi_points_with_variable_resources as sim_f
-from libensemble.tools import add_unique_random_streams, parse_args
+from libensemble.tools import parse_args
 
 # For Open-MPI the following lines cannot be used, thus allowing PETSc to import.
 # import libensemble.gen_funcs
@@ -82,9 +83,7 @@ if __name__ == "__main__":
 
     alloc_specs = {"alloc_f": alloc_f}
 
-    persis_info = add_unique_random_streams({}, nworkers + 1)
-
     exit_criteria = {"sim_max": 20}  # must be bigger than sample size to enter into optimization code.
 
     # Perform the run
-    H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, persis_info, alloc_specs, libE_specs)
+    H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, alloc_specs=alloc_specs, libE_specs=libE_specs)

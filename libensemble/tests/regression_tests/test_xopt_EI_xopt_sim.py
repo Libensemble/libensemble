@@ -23,8 +23,7 @@ from gest_api.vocs import VOCS
 from xopt.generators.bayesian.expected_improvement import ExpectedImprovementGenerator
 
 from libensemble import Ensemble
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
-from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
 
 
 # From Xopt/xopt/resources/testing.py
@@ -47,7 +46,7 @@ if __name__ == "__main__":
     n = 2
     batch_size = 4
 
-    libE_specs = LibeSpecs(gen_on_manager=True, nworkers=batch_size)
+    libE_specs = LibeSpecs(nworkers=batch_size)
     libE_specs.reuse_output_dir = True
 
     vocs = VOCS(
@@ -79,21 +78,16 @@ if __name__ == "__main__":
         vocs=vocs,
     )
 
-    alloc_specs = AllocSpecs(alloc_f=alloc_f)
-    exit_criteria = ExitCriteria(sim_max=20)
-
-    workflow = Ensemble(
+    ensemble = Ensemble(
         libE_specs=libE_specs,
         sim_specs=sim_specs,
-        alloc_specs=alloc_specs,
         gen_specs=gen_specs,
-        exit_criteria=exit_criteria,
     )
 
-    H, _, _ = workflow.run()
+    H, _, _ = ensemble.run(sim_max=20)
 
     # Perform the run
-    if workflow.is_manager:
+    if ensemble.is_manager:
         print(f"Completed {len(H)} simulations")
         assert np.array_equal(H["y1"], H["x2"])
         assert np.array_equal(H["c1"], H["x1"])

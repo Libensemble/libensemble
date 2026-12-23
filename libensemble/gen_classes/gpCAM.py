@@ -92,7 +92,8 @@ class GP_CAM(LibensembleGenerator):
             if self.my_gp is None:
                 self.my_gp = GP(self.all_x, self.all_y.flatten(), noise_variances=noise_var)
             else:
-                self.my_gp.tell(self.all_x, self.all_y.flatten(), noise_variances=noise_var)
+                # The accumulated arrays already include every previously observed point.
+                self.my_gp.tell(self.all_x, self.all_y.flatten(), noise_variances=noise_var, append=False)
             self.my_gp.train()
 
 

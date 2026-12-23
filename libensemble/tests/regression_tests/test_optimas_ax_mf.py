@@ -23,8 +23,7 @@ from gest_api.vocs import VOCS
 from optimas.generators import AxMultiFidelityGenerator
 
 from libensemble import Ensemble
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
-from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
 
 
 def eval_func_mf(input_params):
@@ -42,7 +41,7 @@ if __name__ == "__main__":
     n = 2
     batch_size = 2
 
-    libE_specs = LibeSpecs(gen_on_manager=True, nworkers=batch_size)
+    libE_specs = LibeSpecs(nworkers=batch_size)
 
     vocs = VOCS(
         variables={"x0": [-50.0, 5.0], "x1": [-5.0, 15.0], "res": [1.0, 8.0]},
@@ -62,20 +61,15 @@ if __name__ == "__main__":
         vocs=vocs,
     )
 
-    alloc_specs = AllocSpecs(alloc_f=alloc_f)
-    exit_criteria = ExitCriteria(sim_max=6)
-
-    workflow = Ensemble(
+    ensemble = Ensemble(
         libE_specs=libE_specs,
         sim_specs=sim_specs,
-        alloc_specs=alloc_specs,
         gen_specs=gen_specs,
-        exit_criteria=exit_criteria,
     )
 
-    H, _, _ = workflow.run()
+    H, _, _ = ensemble.run(sim_max=6)
 
     # Perform the run
-    if workflow.is_manager:
-        workflow.save_output(__file__)
+    if ensemble.is_manager:
+        ensemble.save_output(__file__)
         print(f"Completed {len(H)} simulations")

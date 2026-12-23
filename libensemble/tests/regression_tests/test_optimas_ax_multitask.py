@@ -31,8 +31,7 @@ from optimas.core import Task
 from optimas.generators import AxMultitaskGenerator
 
 from libensemble import Ensemble
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
-from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+from libensemble.specs import GenSpecs, LibeSpecs, SimSpecs
 
 
 def eval_func_multitask(input_params):
@@ -57,7 +56,7 @@ if __name__ == "__main__":
     n = 2
     batch_size = 2
 
-    libE_specs = LibeSpecs(gen_on_manager=True, nworkers=batch_size)
+    libE_specs = LibeSpecs(nworkers=batch_size)
 
     vocs = VOCS(
         variables={
@@ -73,9 +72,6 @@ if __name__ == "__main__":
         vocs=vocs,
     )
 
-    alloc_specs = AllocSpecs(alloc_f=alloc_f)
-    exit_criteria = ExitCriteria(sim_max=15)
-
     H0 = None  # or np.load("multitask_first_pass.npy")
     for run_num in range(2):
         print(f"\nRun number: {run_num}")
@@ -89,22 +85,20 @@ if __name__ == "__main__":
             vocs=vocs,
         )
 
-        workflow = Ensemble(
+        ensemble = Ensemble(
             libE_specs=libE_specs,
             sim_specs=sim_specs,
-            alloc_specs=alloc_specs,
             gen_specs=gen_specs,
-            exit_criteria=exit_criteria,
             H0=H0,
         )
 
-        H, _, _ = workflow.run()
+        H, _, _ = ensemble.run(sim_max=15)
 
         if run_num == 0:
             H0 = H
-            workflow.save_output("multitask_first_pass", append_attrs=False)  # Allows restart only run
+            ensemble.save_output("multitask_first_pass", append_attrs=False)  # Allows restart only run
 
-        if workflow.is_manager:
+        if ensemble.is_manager:
             if run_num == 1:
-                workflow.save_output("multitask_with_H0")
+                ensemble.save_output("multitask_with_H0")
                 print(f"Second run completed: {len(H)} simulations")

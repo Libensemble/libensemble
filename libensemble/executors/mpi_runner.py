@@ -1,5 +1,6 @@
 import argparse
 import logging
+import math
 
 from libensemble.executors.executor import jassert
 from libensemble.resources import mpi_resources
@@ -19,6 +20,7 @@ class MPIRunner:
             "srun": SRUN_MPIRunner,
             "jsrun": JSRUN_MPIRunner,
             "msmpi": MSMPI_MPIRunner,
+            "flux": FLUX_MPIRunner,
             "custom": MPIRunner,
         }
         runner = None
@@ -123,8 +125,8 @@ class MPIRunner:
     def _set_gpu_env_var(self, wresources, task, gpus_per_node, gpus_env):
         """Add GPU environment variable setting to the tasks environment"""
         jassert(wresources.matching_slots, f"Cannot assign CPUs/GPUs to non-matching slots per node {wresources.slots}")
-        slot_list = wresources.get_slots_as_string(multiplier=wresources.gpus_per_rset_per_node, limit=gpus_per_node)
-        task._add_to_env(gpus_env, slot_list)
+        gpu_list = wresources.get_gpu_ids_as_string(limit=gpus_per_node)
+        task._add_to_env(gpus_env, gpu_list)
 
     def _local_runner_set_gpus(self, task, wresources, extra_args, gpus_per_node, ppn):
         """Set default GPU setting for MPI runner"""
@@ -173,7 +175,7 @@ class MPIRunner:
 
         # gpus per node for this worker.
         if wresources.doihave_gpus():
-            gpus_avail_per_node = wresources.slot_count * wresources.gpus_per_rset_per_node
+            gpus_avail_per_node = len(set(wresources.gpu_ids_on_node)) * wresources.gpus_per_rset_per_node
         else:
             gpus_avail_per_node = 0
 
@@ -187,7 +189,7 @@ class MPIRunner:
                 nnodes = wresources.local_node_count
 
         if ngpus is not None:
-            gpus_req_per_node = ngpus // nnodes
+            gpus_req_per_node = ngpus // nnodes if isinstance(ngpus, int) else math.ceil(ngpus / nnodes)
             if gpus_req_per_node > gpus_avail_per_node:
                 logger.info(f"Asked for more GPUs per node than available - max is {gpus_avail_per_node}")
             gpus_per_node = min(gpus_req_per_node, gpus_avail_per_node)
@@ -245,8 +247,8 @@ class MPIRunner:
             if nprocs:
                 proc_min_nodes = (nprocs + procs_on_node - 1) // procs_on_node
             if ngpus:
-                gpus_on_node = wresources.slot_count * wresources.gpus_per_rset_per_node
-                gpu_min_nodes = (ngpus + gpus_on_node - 1) // gpus_on_node
+                gpus_on_node = len(set(wresources.gpu_ids_on_node)) * wresources.gpus_per_rset_per_node
+                gpu_min_nodes = math.ceil(ngpus / gpus_on_node) if gpus_on_node else 1
 
             min_nodes = max(proc_min_nodes, gpu_min_nodes)
             nnodes = min(min_nodes, total_nodes)
@@ -260,6 +262,9 @@ class MPIRunner:
 
         def adjust_resource(n_units, units_attr, units_name):
             if n_units is not None and nnodes:
+                # Fractional GPU requests are rounded up per node in _assign_gpus
+                if isinstance(n_units, float) and not n_units.is_integer():
+                    return n_units
                 mod_n_units = n_units % nnodes
                 if mod_n_units != 0:
                     try_n_units = n_units + (nnodes - mod_n_units)
@@ -518,4 +523,76 @@ class JSRUN_MPIRunner(MPIRunner):
 
     def express_spec(self, task, nprocs, nnodes, ppn, machinefile, hyperthreads, extra_args, resources, workerID):
         """Returns None, None as jsrun uses neither hostlist or machinefile"""
+        return None, None
+
+
+class FLUX_MPIRunner(MPIRunner):
+    """MPI Runner for Flux Framework (flux run).
+
+    Flux provides flexible resource management and job scheduling.
+    See https://flux-framework.org/ for details.
+    """
+
+    def __init__(self, run_command="flux", platform_info=None):
+        self.run_command = run_command
+        self.subgroup_launch = False  # Flux manages job lifecycle
+        self.mfile_support = False
+        self.arg_nprocs = ("-n", "--ntasks")
+        self.arg_nnodes = ("-N", "--nodes")
+        self.arg_ppn = ("--tasks-per-node",)
+        self.default_mpi_options = None
+        self.default_gpu_arg_type = "option_gpus_per_task"
+        self.default_gpu_args = {"option_gpus_per_task": "-g", "option_gpus_per_node": "--gpus-per-node"}
+        self.platform_info = platform_info
+        self.rm_rpn = False
+
+        # Flux's per-resource options are mutually exclusive with -n/--ntasks,
+        # so express layouts with nodes plus per-task resources.
+        self.mpi_command = [
+            self.run_command,
+            "run",
+            "-N {num_nodes}",
+            "-n {num_procs}",
+            "{extra_args}",
+        ]
+
+    def get_mpi_specs(
+        self,
+        task,
+        nprocs,
+        nnodes,
+        ppn,
+        ngpus,
+        machinefile,
+        hyperthreads,
+        extra_args,
+        auto_assign_gpus,
+        match_procs_to_gpus,
+        resources,
+        workerID,
+    ):
+        specs = super().get_mpi_specs(
+            task,
+            nprocs,
+            nnodes,
+            ppn,
+            ngpus,
+            machinefile,
+            hyperthreads,
+            extra_args,
+            auto_assign_gpus,
+            match_procs_to_gpus,
+            resources,
+            workerID,
+        )
+
+        ppn = specs["procs_per_node"]
+        if ppn:
+            extra_args = self._append_to_extra_args(specs["extra_args"], "-c 1")
+            specs["extra_args"] = extra_args
+            specs["procs_per_node"] = None
+        return specs
+
+    def express_spec(self, task, nprocs, nnodes, ppn, machinefile, hyperthreads, extra_args, resources, workerID):
+        """Returns None, None as flux manages resources internally"""
         return None, None

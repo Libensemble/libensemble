@@ -4,20 +4,22 @@ Ensemble with an MPI Application
 
 This tutorial highlights libEnsemble's capability to portably execute
 and monitor external scripts or user applications within simulation or generator
-functions using the :doc:`executor<../executor/overview>`.
+functions using the :doc:`executor<../executor/ex_index>`.
 
-|Open in Colab|
+.. only:: html
+
+    |Open in Colab|
 
 The calling script registers a compiled executable that simulates
 electrostatic forces between a collection of particles. The simulator function
 launches instances of this executable and reads output files to determine
 the result.
 
-This tutorial uses libEnsemble's :doc:`MPI Executor<../executor/mpi_executor>`,
+This tutorial uses libEnsemble's :doc:`MPI Executor<../executor/ex_index>`,
 which automatically detects available MPI runners and resources.
 
-This example also uses a persistent generator. This generator runs on a
-worker throughout the ensemble, producing new simulation parameters as requested.
+This example also uses a persistent generator. This generator runs on the
+manager throughout the ensemble, producing new simulation parameters as requested.
 
 Getting Started
 ---------------
@@ -49,7 +51,7 @@ generation functions and call libEnsemble. Create a Python file called
     :linenos:
     :end-at: ensemble = Ensemble
 
-We first instantiate our :doc:`MPI Executor<../executor/mpi_executor>`.
+We first instantiate our :doc:`MPI Executor<../executor/ex_index>`.
 Registering an application is as easy as providing the full file-path and giving
 it a memorable name. This Executor will later be used within our simulation
 function to launch the registered app.
@@ -58,17 +60,22 @@ The last line in the above codeblock initializes the ensemble. The :meth:`parse_
 parameter is used to read `comms` and `nworkers` from the command line. This sets
 the respective `libE_specs` options.
 
-Next, we will add basic configuration for the ensemble. As one worker will run a persistent
-generator, we calculate the number of workers that need resources to run simulations.
-We also set `sim_dirs_make` so that a directory is created for each simulation. This
-helps organize output and also helps prevent workers from overwriting previous results.
+Next, we will add basic configuration for the ensemble. The generator runs on the
+manager by default, so every worker is available to run simulations. ``nsim_workers``
+is therefore the total worker count. We set ``sim_dirs_make`` so that a directory
+is created for each simulation. This helps organize output and also helps prevent
+workers from overwriting previous results.
 
 .. literalinclude:: ../../libensemble/tests/functionality_tests/test_executor_forces_tutorial.py
     :language: python
     :linenos:
     :start-at: nsim_workers = ensemble.nworkers
-    :end-at: )
-    :lineno-start: 28
+    :end-before: ensemble.sim_specs
+    :lineno-start: 27
+
+The ``resource_info`` override ensures the test has enough cores on small CI
+nodes; on normal systems it can be omitted and resources are divided among
+workers automatically.
 
 Next we define the :ref:`sim_specs<datastruct-sim-specs>` and
 :ref:`gen_specs<datastruct-gen-specs>`. Recall that these are used to specify
@@ -80,34 +87,17 @@ expect, and also to parameterize user functions:
     :linenos:
     :start-at: ensemble.sim_specs = SimSpecs(
     :end-at: gen_specs_end_tag
-    :lineno-start: 37
+    :lineno-start: 35
 
-Next, configure an allocation function, which starts the one persistent
-generator and farms out the simulations. We also tell it to wait for all
-simulations to return their results, before generating more parameters.
-
-.. literalinclude:: ../../libensemble/tests/functionality_tests/test_executor_forces_tutorial.py
-    :language: python
-    :linenos:
-    :start-at: ensemble.alloc_specs = AllocSpecs
-    :end-at: )
-    :lineno-start: 55
-
-Now we set :ref:`exit_criteria<datastruct-exit-criteria>` to
-exit after running eight simulations.
-
-We also give each worker a seeded random stream, via the
-:ref:`persis_info<datastruct-persis-info>`  option.
-These can be used for random number generation if required.
-
-Finally we :doc:`run<../libe_module>` the ensemble.
+Next, we pass a :ref:`stopping criterion<datastruct-exit-criteria>` to
+:doc:`run<../libe_module>` the ensemble and exit after eight simulations.
 
 .. literalinclude:: ../../libensemble/tests/functionality_tests/test_executor_forces_tutorial.py
     :language: python
     :linenos:
-    :start-at: Instruct libEnsemble
-    :end-at: ensemble.run()
-    :lineno-start: 62
+    :start-at: # Run ensemble; exit after this many simulations
+    :end-at: ensemble.run(sim_max=8)
+    :lineno-start: 51
 
 Exercise
 ^^^^^^^^
@@ -213,7 +203,7 @@ This completes our calling script and simulation function. Run libEnsemble with:
 
     python run_libe_forces.py --nworkers [nworkers]
 
-where ``nworkers`` is one more than the number of concurrent simulations.
+where ``nworkers`` is the number of concurrent simulations.
 
 Output files (including ``forces.stat`` and files containing ``stdout`` and
 ``stderr`` content for each task) should appear in the current working
@@ -336,44 +326,6 @@ These may require additional browsing of the documentation to complete.
 
         ...
 
-Running the generator on the manager
-------------------------------------
-
-As of version 1.3.0, the generator can be run on a thread on the manager,
-using the :ref:`libE_specs<datastruct-libe-specs>` option **gen_on_manager**.
-
-Change the libE_specs as follows.
-
-   .. code-block:: python
-    :linenos:
-    :lineno-start: 28
-
-    nsim_workers = ensemble.nworkers
-
-    # Persistent gen does not need resources
-    ensemble.libE_specs = LibeSpecs(
-        gen_on_manager=True,
-        sim_dirs_make=True,
-        ensemble_dir_path="./test_executor_forces_tutorial",
-    )
-
-When running set ``nworkers`` to the number of workers desired for running simulations.
-E.g., Instead of:
-
-.. code-block:: bash
-
-    python run_libe_forces.py --nworkers 5
-
-use:
-
-.. code-block:: bash
-
-    python run_libe_forces.py --nworkers 4
-
-Note that as the generator random number seed will be zero instead of one, the checksum will change.
-
-For more information see :ref:`Running generator on the manager<gen-on-manager>`.
-
 Running forces application with input file
 ------------------------------------------
 
@@ -447,13 +399,11 @@ The calling script then specifies the templated input file as follows.
 .. code-block:: python
     :linenos:
     :lineno-start: 30
-    :emphasize-lines: 1,7,14
+    :emphasize-lines: 1,6,13
 
     input_file = "forces_input"
 
-    # Persistent gen does not need resources
     ensemble.libE_specs = LibeSpecs(
-        num_resource_sets=nsim_workers,
         sim_dirs_make=True,
         sim_dir_copy_files=[input_file],
     )
@@ -467,13 +417,13 @@ The calling script then specifies the templated input file as follows.
 
 .. Note sphinx does not adjust for lineno-start
 
-Line 36 tells the templated input file to be copied to each simulation directory.
+Line 35 tells the templated input file to be copied to each simulation directory.
 
 An alternative is to use ``sim_input_dir``, which gives the name of a directory
 that may contain multiple files and will be used as the base of each simulation
 directory.
 
-Line 43 gives the input file name and the name of each parameter to the simulation
+Line 42 gives the input file name and the name of each parameter to the simulation
 function.
 
 Multiple parameters
@@ -520,4 +470,4 @@ to generator and simulator functions.
 .. _forces_simple_with_input_file: https://github.com/Libensemble/libensemble/tree/main/libensemble/tests/scaling_tests/forces/forces_simple_with_input_file
 .. _GitHub: https://github.com/Libensemble/libensemble/issues
 .. |Open in Colab| image:: https://colab.research.google.com/assets/colab-badge.svg
-  :target:  http://colab.research.google.com/github/Libensemble/libensemble/blob/develop/examples/tutorials/forces_with_executor/forces_tutorial_notebook.ipynb
+  :target:  https://colab.research.google.com/github/Libensemble/libensemble/blob/develop/examples/tutorials/forces_with_executor/forces_tutorial_notebook.ipynb

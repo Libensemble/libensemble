@@ -17,6 +17,8 @@ setup.
 # TESTSUITE_COMMS: mpi local
 # TESTSUITE_NPROCS: 4
 # TESTSUITE_EXTRA: true
+# TESTSUITE_TIER: slow
+# TESTSUITE_FEATURES: external gpcam
 
 import sys
 import warnings
@@ -24,7 +26,6 @@ import warnings
 import numpy as np
 from gest_api.vocs import VOCS
 
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
 from libensemble.gen_classes.gpCAM import GP_CAM, GP_CAM_Covar
 
 # Import libEnsemble items for this test
@@ -57,15 +58,9 @@ if __name__ == "__main__":
         "persis_in": ["x", "f", "sim_id"],
         "out": [("x", float, (n,))],
         "batch_size": batch_size,
-        "user": {
-            "lb": np.array([-3, -2, -1, -1]),
-            "ub": np.array([3, 2, 1, 1]),
-        },
     }
 
     vocs = VOCS(variables={"x0": [-3, 3], "x1": [-2, 2], "x2": [-1, 1], "x3": [-1, 1]}, objectives={"f": "MINIMIZE"})
-
-    alloc_specs = {"alloc_f": alloc_f}
 
     gen = GP_CAM_Covar(vocs)
 
@@ -89,7 +84,7 @@ if __name__ == "__main__":
             exit_criteria = {"sim_max": num_batches * batch_size, "wallclock_max": 300}
 
         # Perform the run
-        H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, {}, alloc_specs, libE_specs)
+        H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, {}, libE_specs=libE_specs)
         if is_manager:
             assert len(np.unique(H["gen_ended_time"])) == num_batches
 

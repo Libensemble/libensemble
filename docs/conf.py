@@ -1,6 +1,3 @@
-#!/usr/bin/env python3
-# -*- coding: utf-8 -*-
-#
 # liEensemble documentation build configuration file, created by
 # sphinx-quickstart on Fri Aug 18 11:52:31 2017.
 #
@@ -19,10 +16,11 @@
 #
 import os
 import sys
-from datetime import datetime
+from datetime import datetime, timezone
+from runpy import run_path
 from unittest.mock import MagicMock
 
-exec(open("../libensemble/version.py").read())
+__version__ = run_path(os.path.join(os.path.dirname(__file__), "../libensemble/version.py"))["__version__"]
 
 
 class Mock(MagicMock):
@@ -31,7 +29,7 @@ class Mock(MagicMock):
         return MagicMock()
 
 
-autodoc_mock_imports = ["ax", "gpcam", "IPython", "matplotlib", "pandas", "scipy", "surmise"]
+autodoc_mock_imports = ["ax", "globus_compute_sdk", "gpcam", "IPython", "matplotlib", "pandas", "scipy", "surmise"]
 
 MOCK_MODULES = [
     "argparse",
@@ -58,11 +56,6 @@ class AxParameterWarning(Warning):  # Ensure it's a real warning subclass
 # Fix only `AxParameterWarning` while keeping `ax` mocked
 sys.modules["ax.exceptions.core"] = MagicMock()
 sys.modules["ax.exceptions.core"].AxParameterWarning = AxParameterWarning
-
-# from libensemble import *
-# from libensemble.alloc_funcs import *
-# from libensemble.gen_funcs import *
-# from libensemble.sim_funcs import *
 
 
 # sys.path.insert(0, os.path.abspath('.'))
@@ -96,7 +89,6 @@ extensions = [
     "sphinx.ext.napoleon",
     # 'sphinx.ext.autosectionlabel',
     "sphinx.ext.intersphinx",
-    "sphinx.ext.imgconverter",
     "sphinx.ext.mathjax",
     "sphinxcontrib.autodoc_pydantic",
     "sphinx_design",
@@ -112,13 +104,7 @@ spelling_ignore_importable_modules = True
 
 bibtex_bibfiles = ["references.bib"]
 bibtex_default_style = "unsrt"
-# autosectionlabel_prefix_document = True
-# extensions = ['sphinx.ext.autodoc', 'sphinx.ext.napoleon', 'sphinx.ext.imgconverter']
-# breathe_projects = { "libEnsemble": "../code/src/xml/" }
-# breathe_default_project = "libEnsemble"
 
-##breathe_projects_source = {"libEnsemble" : ( "../code/src/", ["libE.py", "test.cpp"] )}
-# breathe_projects_source = {"libEnsemble" : ( "../code/src/", ["test.cpp","test2.cpp"] )}
 
 autodoc_member_order = "bysource"
 model_show_field_summary = "bysource"
@@ -130,12 +116,27 @@ intersphinx_mapping = {
     "community": ("https://libensemble.readthedocs.io/projects/libe-community-examples/en/latest/", None)
 }
 
+# These hosts reject automated requests from Sphinx linkcheck with HTTP 403.
+linkcheck_ignore = [
+    r"https://(docs|www)\.(alcf|lcrc)\.anl\.gov/.*",
+    r"https://www\.mcs\.anl\.gov/.*",
+    r"https://link\.aps\.org/.*",
+    r"https://libensemble\.slack\.com(?:/.*)?$",
+    r"https://software\.intel\.com/.*",
+    r"https://stackoverflow\.com/.*",
+    r"https?://www\.mpich\.org/.*",
+    r"https://www\.sfu\.ca/~ssurjano/camel6\.html",
+    r"https://github\.com/Libensemble/libensemble/blob/.*",
+    r"https://img\.shields\.io/conda/v/conda-forge/libensemble",
+    r"https://github\.com/xopt-org/Xopt",
+]
+
 autodoc_pydantic_model_show_json = False
 
 extlinks = {
-    "duref": ("http://docutils.sourceforge.net/docs/ref/rst/" "restructuredtext.html#%s", ""),
-    "durole": ("http://docutils.sourceforge.net/docs/ref/rst/" "roles.html#%s", ""),
-    "dudir": ("http://docutils.sourceforge.net/docs/ref/rst/" "directives.html#%s", ""),
+    "duref": ("http://docutils.sourceforge.net/docs/ref/rst/restructuredtext.html#%s", ""),
+    "durole": ("http://docutils.sourceforge.net/docs/ref/rst/roles.html#%s", ""),
+    "dudir": ("http://docutils.sourceforge.net/docs/ref/rst/directives.html#%s", ""),
 }
 
 # Add any paths that contain templates here, relative to this directory.
@@ -147,7 +148,7 @@ bibtex_bibfiles = ["references.bib"]
 # The suffix(es) of source filenames.
 # You can specify multiple suffix as a list of string:
 #
-# source_suffix = ['.rst', '.md']
+# source_suffix = ['.md', '.rst']
 source_suffix = ".rst"
 
 # The master toctree document.
@@ -158,7 +159,7 @@ latex_doc = "latex_index"
 
 # General information about the project.
 project = "libEnsemble"
-copyright = str(datetime.now().year) + " Argonne National Laboratory"
+copyright = str(datetime.now(timezone.utc).year) + " Argonne National Laboratory"
 author = "Jeffrey Larson, Stephen Hudson, Stefan M. Wild, David Bindel and John-Luke Navarro"
 today_fmt = "%B %-d, %Y"
 
@@ -185,6 +186,7 @@ exclude_patterns = ["_build", "Thumbs.db", ".DS_Store", "**.ipynb_checkpoints"]
 
 # The name of the Pygments (syntax highlighting) style to use.
 pygments_style = "sphinx"
+pygments_dark_style = "monokai"
 
 # If true, `todo` and `todoList` produce output, else they produce nothing.
 todo_include_todos = False
@@ -192,12 +194,13 @@ todo_include_todos = False
 # Evaluate most references and links for correctness - but many are incorrect
 nitpicky = True
 nitpick_ignore = []
-for line in open("nitpicky"):
-    if line.strip() == "" or line.startswith("#"):
-        continue
-    dtype, target = line.split(None, 1)
-    target = target.strip()
-    nitpick_ignore.append((dtype, target))
+with open("nitpicky") as f:
+    for line in f:
+        if line.strip() == "" or line.startswith("#"):
+            continue
+        dtype, target = line.split(None, 1)
+        target = target.strip()
+        nitpick_ignore.append((dtype, target))
 
 # -- Options for HTML output ----------------------------------------------
 
@@ -210,18 +213,23 @@ for line in open("nitpicky"):
 # html_theme = 'sphinxdoc'
 # html_theme = "sphinx_book_theme"
 
-html_theme = "sphinx_rtd_theme"
+html_theme = "furo"
 
-html_logo = "./images/libE_logo_white.png"
+# html_logo = "./images/libE_logo_white.png"
 html_favicon = "./images/libE_logo_circle.png"
 html_title = "libEnsemble"
 
-# Theme options are theme-specific and customize the look and feel of a theme
+# Theme options are theme-specific and customize the look and feel of the theme
 # further.  For a list of options available for each theme, see the
 # documentation.
 #
 html_theme_options = {
-    "logo_only": True,
+    "announcement": "<em>libEnsemble v2.0 is released, with many new features and changes.</em>",
+    "source_repository": "https://github.com/Libensemble/libensemble/",
+    "source_branch": "main",
+    "source_directory": "docs/",
+    "light_logo": "libE_logo.png",
+    "dark_logo": "libE_logo_white.png",
 }
 # Add any paths that contain custom static files (such as style sheets) here,
 # relative to this directory. They are copied after the builtin static files,
@@ -238,22 +246,6 @@ def remove_noqa(app, what, name, obj, options, lines):
 def setup(app):
     app.add_css_file("my_theme.css")
     app.connect("autodoc-process-docstring", remove_noqa)
-
-
-# Custom sidebar templates, must be a dictionary that maps document names
-# to template names.
-#
-# This is required for the alabaster theme
-# refs: http://alabaster.readthedocs.io/en/latest/installation.html#sidebars
-# html_sidebars = {
-#    '**': [
-#        'about.html',
-#        'navigation.html',
-#        'relations.html',  # needs 'show_related': True theme option to display
-#        'searchbox.html',
-#        'donate.html',
-#    ]
-# }
 
 
 # -- Options for HTMLHelp output ------------------------------------------

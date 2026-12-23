@@ -1,13 +1,25 @@
+from libensemble._deprecation import warn_deprecated
 from libensemble.tools.alloc_support import AllocSupport, InsufficientFreeResources
+
+warn_deprecated(
+    name="libensemble.alloc_funcs.fast_alloc",
+    replacement="libensemble.alloc_funcs.give_sim_work_first.give_sim_work_first "
+    "or the default only_persistent_gens with a persistent generator",
+)
 
 
 def give_sim_work_first(W, H, sim_specs, gen_specs, alloc_specs, persis_info, libE_info):
     """
+    .. deprecated:: 2.0
+        ``fast_alloc.give_sim_work_first`` is deprecated and will be removed in libEnsemble 2.1.
+        Use :func:`give_sim_work_first.give_sim_work_first` or the
+        default ``only_persistent_gens`` (with a persistent generator) instead.
+
     This allocation function gives (in order) entries in ``H`` to idle workers
     to evaluate in the simulation function. The fields in ``sim_specs["in"]``
     are given. If all entries in `H` have been given a be evaluated, a worker
     is told to call the generator function, provided this wouldn't result in
-    more than ``alloc_specs["user"]["num_active_gen"]`` active generators.
+    more than ``gen_specs["num_active_gens"]`` or ``alloc_specs["user"]["num_active_gens"]`` active generators.
 
     This fast_alloc variation of give_sim_work_first is useful for cases that
     simply iterate through H, issuing evaluations in order and, in particular,
@@ -23,7 +35,8 @@ def give_sim_work_first(W, H, sim_specs, gen_specs, alloc_specs, persis_info, li
     if libE_info["sim_max_given"] or not libE_info["any_idle_workers"]:
         return {}, persis_info
 
-    user = alloc_specs.get("user", {})
+    user = {**gen_specs, **alloc_specs.get("user", {})}
+
     manage_resources = libE_info["use_resource_sets"]
 
     support = AllocSupport(W, manage_resources, persis_info, libE_info)

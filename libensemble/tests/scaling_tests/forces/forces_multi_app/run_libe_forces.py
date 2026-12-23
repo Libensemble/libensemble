@@ -24,6 +24,7 @@ E.g., if running on one node with eight GPUs, then use:
 
 import os
 import sys
+from pathlib import Path
 
 import numpy as np
 from forces_simf import run_forces  # Sim func from current dir
@@ -32,15 +33,15 @@ from libensemble import Ensemble
 from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
 from libensemble.executors import MPIExecutor
 from libensemble.gen_funcs.persistent_sampling_var_resources import uniform_sample_diff_simulations as gen_f
-from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+from libensemble.specs import AllocSpecs, GenSpecs, LibeSpecs, SimSpecs
 
 if __name__ == "__main__":
     # Initialize MPI Executor instance
     exctr = MPIExecutor()
 
     # Register simulation executable with executor
-    cpu_app = os.path.join(os.getcwd(), "../forces_app/forces_cpu.x")
-    gpu_app = os.path.join(os.getcwd(), "../forces_app/forces_gpu.x")
+    cpu_app = Path.cwd() / "../forces_app/forces_cpu.x"
+    gpu_app = Path.cwd() / "../forces_app/forces_gpu.x"
 
     if not os.path.isfile(cpu_app):
         sys.exit(f"{cpu_app} not found - please build first in ../forces_app dir")
@@ -94,14 +95,9 @@ if __name__ == "__main__":
         },
     )
 
-    # Instruct libEnsemble to exit after this many simulations.
-    ensemble.exit_criteria = ExitCriteria(sim_max=nsim_workers * 2)
-
-    # Seed random streams for each worker, particularly for gen_f.
-    ensemble.add_random_streams()
-
-    # Run ensemble
-    ensemble.run()
+    # Run ensemble; exit after this many simulations
+    sim_max = nsim_workers * 2
+    ensemble.run(sim_max=sim_max)
 
     if ensemble.is_manager:
         # Note, this will change if changing sim_max, nworkers, lb, ub, etc.
@@ -109,7 +105,7 @@ if __name__ == "__main__":
         print(f"Final energy checksum: {chksum}")
 
         exp_chksums = {16: -21935405.696289998, 32: -26563930.6356}
-        exp_chksum = exp_chksums.get(ensemble.exit_criteria.sim_max)
+        exp_chksum = exp_chksums.get(sim_max)
 
         if exp_chksum is not None:
             assert np.isclose(chksum, exp_chksum), f"energy check sum is {chksum}"

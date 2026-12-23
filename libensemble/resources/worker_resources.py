@@ -1,9 +1,10 @@
 from __future__ import annotations
 
 import logging
+import math
 import os
 from collections import Counter, OrderedDict
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 import numpy as np
 
@@ -51,7 +52,6 @@ class ResourceManager(RSetResources):
         self.index_list = ResourceManager.get_index_list(
             self.num_workers,
             self.total_num_rsets,
-            resources.zero_resource_workers,
         )
 
         self.rsets = np.zeros(self.total_num_rsets, dtype=ResourceManager.man_rset_dtype)
@@ -102,19 +102,21 @@ class ResourceManager(RSetResources):
             self.nongpu_rsets_free += np.count_nonzero(~self.rsets["gpus"][rsets_to_free])
 
     @staticmethod
-    def get_index_list(num_workers: int, num_rsets: int, zero_resource_list: list[int | Any]) -> list[int | None]:
-        """Map WorkerID to index into a nodelist"""
+    def get_index_list(num_workers: int, num_rsets: int) -> list[int | None]:
+        """Map WorkerID to index into a nodelist.
+
+        Index 0 is always None since workers are 1-indexed. Worker 0 (gen-on-manager)
+        resource assignment is handled separately. For gen_on_worker mode, worker 0 is
+        never started, so index_list[0] is never accessed.
+        """
         index = 0
-        index_list = []
+        index_list: list[int | None] = [None]  # index 0: worker 0 not in default rset mapping
         for i in range(1, num_workers + 1):
-            if i in zero_resource_list:
+            if index >= num_rsets:
+                # Not enough rsets
                 index_list.append(None)
             else:
-                if index >= num_rsets:
-                    # Not enough rsets
-                    index_list.append(None)
-                else:
-                    index_list.append(index)
+                index_list.append(index)
                 index += 1
         return index_list
 
@@ -197,7 +199,7 @@ class WorkerResources(RSetResources):
         self.matching_slots = True
         self.slot_count = None
         self.slots_on_node = None
-        self.zero_resource_workers = resources.zero_resource_workers
+        self.gpu_ids_on_node = None
         self.local_node_count = len(self.local_nodelist)
         self.set_slot_count()
         self.gen_nprocs = None
@@ -252,6 +254,27 @@ class WorkerResources(RSetResources):
         """
         os.environ[env_var] = self.get_slots_as_string(multiplier, delimiter)
 
+    def get_gpu_ids_as_string(self, delimiter=",", limit=None):
+        """Returns physical GPU IDs for the worker's assigned GPU resource sets.
+
+        :param delimiter: Optional str. Delimiter for output string.
+        :param limit: Optional int or float. Maximum GPUs (a fractional limit is rounded up).
+        """
+        if self.gpu_ids_on_node is None:
+            logger.warning("GPU IDs on node is None when requested as a string")
+            return None
+        gpu_ids = []
+        for gpu_id in self.gpu_ids_on_node:
+            if gpu_id >= 0:
+                gpu_ids.extend(range(gpu_id * self.gpus_per_rset_per_node, (gpu_id + 1) * self.gpus_per_rset_per_node))
+        gpu_ids = list(OrderedDict.fromkeys(gpu_ids))
+        if limit is not None:
+            gpu_ids = gpu_ids[: math.ceil(limit)]
+        if self.tiles_per_gpu > 1:
+            ntiles = self.tiles_per_gpu
+            gpu_ids = [f"{i // ntiles}.{i % ntiles}" for i in gpu_ids]
+        return delimiter.join(map(str, gpu_ids))
+
     def set_env_to_gpus(self, env_var=None, delimiter=","):
         """Sets the given environment variable to GPUs
 
@@ -276,7 +299,7 @@ class WorkerResources(RSetResources):
         """
         assert self.matching_slots, f"Cannot assign GPUs to non-matching slots per node {self.slots}"
         if self.doihave_gpus():
-            env_value = self.get_slots_as_string(multiplier=self.gpus_per_rset_per_node, limit=self.gen_ngpus)
+            env_value = self.get_gpu_ids_as_string(limit=self.gen_ngpus)
             if env_var is None:
                 if self.platform_info is not None:
                     if self.platform_info.get("gpu_setting_type") == "env":
@@ -306,9 +329,6 @@ class WorkerResources(RSetResources):
                  slot_count - number of slots on each node
                  local_node_count
         """
-        if self.workerID in self.zero_resource_workers:
-            return
-
         if rset_team != self.rset_team:  # Order matters
             self.rset_team = rset_team
             self.num_rsets = len(rset_team)
@@ -317,6 +337,9 @@ class WorkerResources(RSetResources):
                 self.rset_team,
                 self.split_list,
                 self.rsets_per_node,
+            )
+            self.gpu_ids_on_node = WorkerResources.get_local_gpu_ids(
+                self.rset_team, self.all_rsets, self.split_list, self.local_nodelist[0] if self.local_nodelist else None
             )
             self.set_slot_count()
             self.local_node_count = len(self.local_nodelist)
@@ -350,6 +373,15 @@ class WorkerResources(RSetResources):
             self.slot_count = first_len if self.even_slots else None
 
     @staticmethod
+    def get_local_gpu_ids(rset_team: list[int], all_rsets, split_list, node) -> list[int]:
+        """Return physical GPU IDs on the worker's first local node."""
+        return [
+            int(all_rsets["gpu_id"][rset])
+            for rset in rset_team
+            if all_rsets["gpus"][rset] and (node is None or split_list[rset][0] == node)
+        ]
+
+    @staticmethod
     def get_local_nodelist(
         workerID: int, rset_team: list[int], split_list: list[list[str]], rsets_per_node: int
     ) -> tuple[list[str], dict[str, list[int]]]:
@@ -364,7 +396,7 @@ class WorkerResources(RSetResources):
         local_nodelist = list(OrderedDict.fromkeys(team_list))  # Maintain order of nodes
         logger.debug(f"Worker's local_nodelist is {local_nodelist}")
 
-        slots = {}
+        slots: dict[str, list[int]] = {}
         for node in local_nodelist:
             slots[node] = []
 

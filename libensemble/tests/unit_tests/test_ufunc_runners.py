@@ -1,10 +1,16 @@
-import mock
+from unittest.mock import Mock
+
 import numpy as np
 import pytest
+from gest_api.vocs import VOCS
 
 import libensemble.tests.unit_tests.setup as setup
+from libensemble.gen_classes.preloaded import PreloadedSampleGenerator
+from libensemble.gen_classes.sampling import UniformSample
+from libensemble.message_numbers import EVAL_GEN_TAG, PERSIS_STOP
+from libensemble.specs import GenSpecs
 from libensemble.tools.fields_keys import libE_fields
-from libensemble.utils.runners import Runner
+from libensemble.utils.runners import LibensembleGenRunner, Runner
 
 
 def get_ufunc_args():
@@ -68,75 +74,81 @@ def test_persis_info_from_none():
     assert result == (calc_in, {})
 
 
-@pytest.mark.extra
-def test_globus_compute_runner_init():
-    calc_in, sim_specs, gen_specs = get_ufunc_args()
+def test_stopped_generator_delivers_updates_before_return():
+    class StoppingSampler(UniformSample):
+        def __init__(self, vocs):
+            super().__init__(vocs)
+            self._stopped = False
+            self.updates = []
 
-    sim_specs["globus_compute_endpoint"] = "1234"
+        def suggest_numpy(self, n_trials):
+            if self._stopped:
+                return np.zeros(0, dtype=self.np_dtype)
+            return super().suggest_numpy(n_trials)
 
-    with mock.patch("globus_compute_sdk.Executor"):
-        runner = Runner.from_specs(sim_specs)
+        def ingest_numpy(self, results):
+            self.updates.append(results.copy())
+            self._stopped = True
 
-        assert hasattr(
-            runner, "globus_compute_executor"
-        ), "Globus ComputeExecutor should have been instantiated when globus_compute_endpoint found in specs"
+        def suggest_updates(self):
+            updates, self.updates = self.updates, []
+            return updates
 
+    vocs = VOCS(variables={"x0": [0, 1], "x1": [0, 1]}, objectives={"f": "MINIMIZE"})
+    generator = StoppingSampler(vocs)
+    runner = Runner.from_specs({"generator": generator, "out": [("x", float, 2)], "batch_size": 1})
+    feedback = np.array([([0.2, 0.7],)], dtype=[("x", float, 2)])
+    runner.ps = Mock()
+    runner.ps.send_recv.return_value = (EVAL_GEN_TAG, {}, feedback)
 
-@pytest.mark.extra
-def test_globus_compute_runner_pass():
-    calc_in, sim_specs, gen_specs = get_ufunc_args()
-
-    sim_specs["globus_compute_endpoint"] = "1234"
-
-    with mock.patch("globus_compute_sdk.Executor"):
-        runner = Runner.from_specs(sim_specs)
-
-        #  Creating Mock Globus ComputeExecutor and Globus Compute future object - no exception
-        globus_compute_mock = mock.Mock()
-        globus_compute_future = mock.Mock()
-        globus_compute_mock.submit_to_registered_function.return_value = globus_compute_future
-        globus_compute_future.exception.return_value = None
-        globus_compute_future.result.return_value = (True, True)
-
-        runner.globus_compute_executor = globus_compute_mock
-        runners = {1: runner.run}
-
-        libE_info = {"H_rows": np.array([2, 3, 4]), "workerID": 1, "comm": "fakecomm"}
-
-        out, persis_info = runners[1](calc_in, {"libE_info": libE_info, "persis_info": {}, "tag": 1})
-
-        assert all([out, persis_info]), "Globus Compute runner correctly returned results"
+    assert runner._loop_over_gen(EVAL_GEN_TAG, {}, feedback) is None
+    assert generator._stopped
+    runner.ps.send_recv.assert_called_once()
+    sent = runner.ps.send_recv.call_args.args[0]
+    assert sent.dtype.names == ("x",)
+    assert sent.shape == (1,)
+    runner.ps.send.assert_called_once()
+    update = runner.ps.send.call_args.args[0]
+    assert runner.ps.send.call_args.kwargs == {"keep_state": True}
+    np.testing.assert_array_equal(update, feedback)
+    assert generator.updates == []
 
 
-@pytest.mark.extra
-def test_globus_compute_runner_fail():
-    calc_in, sim_specs, gen_specs = get_ufunc_args()
+def test_empty_non_stopped_generator_sends_and_ingests_feedback():
+    generator = PreloadedSampleGenerator([{"x": 0.5}])
+    assert generator.suggest(1) == [{"x": 0.5}]
+    generator.ingest = Mock(wraps=generator.ingest)
+    runner = Runner.from_specs({"generator": generator, "out": [("x", float)], "batch_size": 1})
+    feedback = np.array([(0.5,)], dtype=[("x", float)])
+    runner.ps = Mock()
+    runner.ps.send_recv.return_value = (PERSIS_STOP, {}, feedback)
 
-    gen_specs["globus_compute_endpoint"] = "4321"
+    assert runner._loop_over_gen(EVAL_GEN_TAG, {}, feedback) is feedback
+    runner.ps.send_recv.assert_called_once()
+    sent = runner.ps.send_recv.call_args.args[0]
+    assert sent.dtype == feedback.dtype
+    assert len(sent) == 0
+    runner.ps.send.assert_not_called()
+    generator.ingest.assert_called_once_with([{"x": 0.5}])
 
-    with mock.patch("globus_compute_sdk.Executor"):
-        runner = Runner.from_specs(gen_specs)
 
-        #  Creating Mock Globus ComputeExecutor and Globus Compute future object - yes exception
-        globus_compute_mock = mock.Mock()
-        globus_compute_future = mock.Mock()
-        globus_compute_mock.submit_to_registered_function.return_value = globus_compute_future
-        globus_compute_future.exception.return_value = Exception
+@pytest.mark.parametrize("case", ["empty", "no_mapping", "no_output"])
+def test_align_output_fields_passthrough(case):
+    variables = {"x": [0, 1]} if case == "no_mapping" else {"x0": [0, 1], "x1": [0, 1]}
+    generator = UniformSample(VOCS(variables=variables, objectives={"f": "MINIMIZE"}))
+    output = [] if case == "no_output" else [("x", float, 2)]
+    if case == "no_mapping":
+        output = [("x", float)]
+    specs = GenSpecs(generator=generator, outputs=output)
+    runner = Runner.from_specs(specs.model_dump(by_alias=True))
+    assert isinstance(runner, LibensembleGenRunner)
+    assert bool(generator.variables_mapping) == (case != "no_mapping")
+    points = generator.suggest_numpy(0 if case == "empty" else 1)
 
-        runner.globus_compute_executor = globus_compute_mock
-        runners = {2: runner.run}
-
-        libE_info = {"H_rows": np.array([2, 3, 4]), "workerID": 1, "comm": "fakecomm"}
-
-        with pytest.raises(Exception):
-            out, persis_info = runners[2](calc_in, {"libE_info": libE_info, "persis_info": {}, "tag": 2})
-            pytest.fail("Expected exception")
+    assert runner._align_output_fields(points) is points
 
 
 if __name__ == "__main__":
     test_normal_runners()
     test_thread_runners()
     test_persis_info_from_none()
-    test_globus_compute_runner_init()
-    test_globus_compute_runner_pass()
-    test_globus_compute_runner_fail()

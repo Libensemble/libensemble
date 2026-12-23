@@ -1,5 +1,7 @@
 .. libEnsemble documentation master file for the latex build
 
+:orphan:
+
 =====
 Dummy
 =====
@@ -11,6 +13,7 @@ Dummy
    programming_libE
    running_libE
    platforms/platforms_index
+   migrating_to_2
 
 Developer's Guide
 =================
@@ -34,7 +37,7 @@ other libEnsemble information.
 .. toctree::
    :maxdepth: 3
 
-   advanced_installation
+   advanced_installation/advanced_installation
    tutorials/tutorials
    FAQ
    known_issues

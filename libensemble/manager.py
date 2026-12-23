@@ -3,8 +3,10 @@ libEnsemble manager routines
 ============================
 """
 
+import concurrent.futures
 import cProfile
 import glob
+import inspect
 import logging
 import os
 import platform
@@ -12,6 +14,7 @@ import socket
 import sys
 import time
 import traceback
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -19,8 +22,10 @@ import numpy.typing as npt
 from numpy.lib.recfunctions import repack_fields
 
 from libensemble.comms.comms import CommFinishedException, QCommThread
+from libensemble.comms.logs import LogConfig
 from libensemble.executors.executor import Executor
 from libensemble.message_numbers import (
+    CACHE_RETRIEVE,
     EVAL_GEN_TAG,
     EVAL_SIM_TAG,
     FINISHED_PERSISTENT_GEN_TAG,
@@ -29,15 +34,21 @@ from libensemble.message_numbers import (
     MAN_SIGNAL_KILL,
     PERSIS_STOP,
     STOP_TAG,
+    TASK_FAILED,
+    TASK_FAILED_TO_START,
+    WORKER_DONE,
+    WORKER_KILL_ON_TIMEOUT,
+    calc_status_strings,
     calc_type_strings,
 )
 from libensemble.resources.resources import Resources
 from libensemble.tools.fields_keys import protected_libE_fields
-from libensemble.tools.tools import _PERSIS_RETURN_WARNING, _USER_CALC_DIR_WARNING
+from libensemble.tools.tools import _USER_CALC_DIR_WARNING
+from libensemble.utils.globus_compute import GCSession
 from libensemble.utils.misc import _WorkerIndexer, extract_H_ranges
 from libensemble.utils.output_directory import EnsembleDirectory
 from libensemble.utils.timer import Timer
-from libensemble.worker import WorkerErrMsg, worker_main
+from libensemble.worker import Worker, WorkerErrMsg, worker_main
 
 logger = logging.getLogger(__name__)
 # For debug messages - uncomment
@@ -56,7 +67,7 @@ class LoggedException(Exception):
     """Raise exception for handling without re-logging"""
 
 
-def report_worker_exc(wrk_exc: Exception = None) -> None:
+def report_worker_exc(wrk_exc: Exception | None = None) -> None:
     """Write worker exception to log"""
     if wrk_exc is not None:
         from_line, msg, exc = wrk_exc.args
@@ -74,7 +85,7 @@ def manager_main(
     exit_criteria: dict,
     persis_info: dict,
     wcomms: list = [],
-) -> (dict, int, int):
+) -> tuple[dict, int, int]:
     """Manager routine to coordinate the generation and simulation evaluations
 
     Parameters
@@ -164,7 +175,6 @@ class Manager:
         ("persis_state", int),
         ("active_recv", bool),
         ("gen_started_time", float),
-        ("zero_resource_worker", bool),
     ]
 
     def _run_additional_worker(self, hist, sim_specs, gen_specs, libE_specs):
@@ -174,7 +184,7 @@ class Manager:
         }
         local_worker_comm = QCommThread(
             worker_main,
-            len(self.wcomms),
+            libE_specs["nworkers"] if libE_specs.get("_gc_only") else len(self.wcomms),
             sim_specs,
             gen_specs,
             libE_specs,
@@ -204,6 +214,7 @@ class Manager:
         timer.start()
         self.date_start = timer.date_start.replace(" ", "_")
         self.safe_mode = libE_specs.get("safe_mode")
+        self.use_cache = libE_specs.get("cache_long_sims")
         self.kill_canceled_sims = libE_specs.get("kill_canceled_sims")
         self.hist = hist
         self.hist.safe_mode = self.safe_mode
@@ -213,14 +224,26 @@ class Manager:
         self.gen_specs = gen_specs
         self.exit_criteria = exit_criteria
         self.elapsed = lambda: timer.elapsed
+        self._service_idle_start: float | None = None  # service_mode idle tracker
         self.wcomms = wcomms
         self.WorkerExc = False
-        self.persis_pending = []
+        self.persis_pending: list[int] = []
         self.live_data = libE_specs.get("live_data")
+        if self.use_cache:
+            self.hist.init_cache(
+                self.libE_specs.get("cache_name"),
+                self.libE_specs.get("cache_dir"),
+                spec_hash=self.libE_specs.get("_spec_hash"),
+                min_runtime=self.libE_specs.get("cache_min_runtime", 1.0),
+            )
+        self.from_cache: Any = None
+        self.cache_hit = False
 
         dyn_keys = ("resource_sets", "num_procs", "num_gpus")
         dyn_keys_in_H = any(k in self.hist.H.dtype.names for k in dyn_keys)
-        self.use_resource_sets = dyn_keys_in_H or self.libE_specs.get("num_resource_sets")
+        self.use_resource_sets = not libE_specs.get("_gc_only") and (
+            dyn_keys_in_H or self.libE_specs.get("num_resource_sets")
+        )
         self.gen_num_procs = libE_specs.get("gen_num_procs", 0)
         self.gen_num_gpus = libE_specs.get("gen_num_gpus", 0)
 
@@ -231,19 +254,32 @@ class Manager:
             (1, "stop_val", self.term_test_stop_val),
         ]
 
-        gen_on_manager = self.libE_specs.get("gen_on_manager", False)
+        if libE_specs.get("_gc_only"):
+            self._init_gc()
 
-        self.W = np.zeros(len(self.wcomms) + gen_on_manager, dtype=Manager.worker_dtype)
-        if gen_on_manager:
+        gen_on_worker = self.libE_specs.get("gen_on_worker", False)
+        len_W = len(self.wcomms) + 1 - gen_on_worker  # if gen_on_worker, len_W = len(self.wcomms)
+
+        self.W = np.zeros(len_W, dtype=Manager.worker_dtype)
+        if gen_on_worker:
+            self.W["worker_id"] = np.arange(len(self.wcomms)) + 1  # [1, 2, 3, ...]
+        else:
             self.W["worker_id"] = np.arange(len(self.wcomms) + 1)  # [0, 1, 2, ...]
             self.W[0]["gen_worker"] = True
             local_worker_comm = self._run_additional_worker(hist, sim_specs, gen_specs, libE_specs)
             self.wcomms = [local_worker_comm] + self.wcomms
-        else:
-            self.W["worker_id"] = np.arange(len(self.wcomms)) + 1  # [1, 2, 3, ...]
 
-        self.W = _WorkerIndexer(self.W, gen_on_manager)
-        self.wcomms = _WorkerIndexer(self.wcomms, gen_on_manager)
+        if libE_specs.get("_gc_only"):
+            n_virtual = libE_specs["nworkers"]
+            virtual_W = np.zeros(n_virtual, dtype=Manager.worker_dtype)
+            start_id = len(self.W)
+            virtual_W["worker_id"] = np.arange(start_id, start_id + n_virtual)
+            virtual_W["gen_worker"] = False
+            self.W = np.concatenate([self.W, virtual_W])
+            self.wcomms = self.wcomms + [None] * n_virtual
+
+        self.W = _WorkerIndexer(self.W, 1 - gen_on_worker)  # if gen on worker, then no additional worker
+        self.wcomms = _WorkerIndexer(self.wcomms, 1 - gen_on_worker)  # type: ignore[assignment]
 
         temp_EnsembleDirectory = EnsembleDirectory(libE_specs=libE_specs)
         self.resources = Resources.resources
@@ -251,9 +287,9 @@ class Manager:
         if self.resources is not None:
             gresource = self.resources.glob_resources
             self.scheduler_opts = gresource.update_scheduler_opts(self.scheduler_opts)
-            for wrk in self.W:
-                if wrk["worker_id"] in gresource.zero_resource_workers:
-                    wrk["zero_resource_worker"] = True
+            if self.resources.resource_manager is not None and self.resources.resource_manager.rsets_sizing_msg:
+                logger.info(self.resources.resource_manager.rsets_sizing_msg)
+            self._check_gpu_sharing(gresource)
 
         for wrk in self.W:
             if wrk["worker_id"] in self.libE_specs.get("gen_workers", []):
@@ -262,13 +298,27 @@ class Manager:
         try:
             temp_EnsembleDirectory.make_copyback()
         except AssertionError as e:  # Ensemble dir exists and isn't empty.
-            logger.manager_warning(_USER_CALC_DIR_WARNING.format(temp_EnsembleDirectory.ensemble_dir))
+            logger.manager_warning(_USER_CALC_DIR_WARNING.format(temp_EnsembleDirectory.ensemble_dir))  # type: ignore
             self._kill_workers()
             raise ManagerException(
                 "Manager errored on initialization",
                 "Ensemble directory already existed and wasn't empty.",
                 "To reuse ensemble dir, set libE_specs['reuse_output_dir'] = True",
                 e,
+            )
+
+    def _check_gpu_sharing(self, gresource) -> None:
+        """Warn about gpu_sharing_factor configurations that will not share GPUs as intended"""
+        sf = gresource.gpu_sharing_factor
+        if sf <= 1:
+            return
+        if not gresource.gpus_avail_per_node:
+            logger.manager_warning(f"gpu_sharing_factor={sf} is set, but no GPUs were detected. It will be ignored.")
+        elif "num_gpus" not in self.hist.H.dtype.names and not self.gen_num_gpus:
+            logger.manager_warning(
+                f"gpu_sharing_factor={sf} is set, but tasks do not request GPUs. For best GPU utilization, "
+                "tasks should request GPUs via a 'num_gpus' field in gen_specs['out'] (or 'gen_num_gpus' "
+                "for generators). Without GPU requests, tasks are not placed by GPU share and GPUs may be underused."
             )
 
     # --- Termination logic routines
@@ -289,7 +339,10 @@ class Manager:
         """Checks against stop value criterion"""
         key, val = stop_val
         H = self.hist.H
-        return np.any(filter_nans(H[key][H["sim_ended"]]) <= val)
+        ended = H["sim_ended"]
+        if self.libE_specs.get("_gc_only"):
+            ended = ended & ~np.isin(H["sim_status"], (TASK_FAILED, TASK_FAILED_TO_START, MAN_SIGNAL_KILL))
+        return np.any(filter_nans(H[key][ended]) <= val)
 
     def term_test(self, logged: bool = True) -> bool | int:
         """Checks termination criteria"""
@@ -306,7 +359,8 @@ class Manager:
     def _kill_workers(self) -> None:
         """Kills the workers"""
         for w in self.W["worker_id"]:
-            self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_FINISH)
+            if self.wcomms[w] is not None:
+                self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_FINISH)
 
     def _clean_up_thread(self) -> None:
         if 0 in self.W["worker_id"]:
@@ -338,7 +392,7 @@ class Manager:
     def _save_every_k_sims(self, complete: bool) -> None:
         """Saves history every kth sim step"""
         self._save_every_k(
-            os.path.join(self.libE_specs["workflow_dir_path"], "{}_{}after_sim_{}.npy"),
+            str(Path(self.libE_specs["workflow_dir_path"]) / "{}_{}after_sim_{}.npy"),
             self.hist.sim_ended_count,
             self.libE_specs["save_every_k_sims"],
             complete,
@@ -347,7 +401,7 @@ class Manager:
     def _save_every_k_gens(self, complete: bool) -> None:
         """Saves history every kth gen step"""
         self._save_every_k(
-            os.path.join(self.libE_specs["workflow_dir_path"], "{}_{}after_gen_{}.npy"),
+            str(Path(self.libE_specs["workflow_dir_path"]) / "{}_{}after_gen_{}.npy"),
             self.hist.index,
             self.libE_specs["save_every_k_gens"],
             complete,
@@ -393,22 +447,25 @@ class Manager:
 
         If rsets are not assigned, then assign using default mapping
         """
-        resource_manager = self.resources.resource_manager
+        resource_manager = self.resources.resource_manager  # type: ignore
+        if resource_manager is None:
+            return
+
         rset_req = Work["libE_info"].get("rset_team")
 
         if rset_req is None:
             rset_team = []
-            default_rset = resource_manager.index_list[w - 1]
+            default_rset = resource_manager.index_list[w]  # type: ignore
             if default_rset is not None:
                 rset_team.append(default_rset)
             Work["libE_info"]["rset_team"] = rset_team
 
-        resource_manager.assign_rsets(Work["libE_info"]["rset_team"], w)
+        resource_manager.assign_rsets(Work["libE_info"]["rset_team"], w)  # type: ignore
 
     def _freeup_resources(self, w: int) -> None:
         """Free up resources assigned to the worker"""
         if self.resources:
-            self.resources.resource_manager.free_rsets(w)
+            self.resources.resource_manager.free_rsets(w)  # type: ignore
 
     def _ensure_sim_id_in_persis_in(self, D: npt.NDArray) -> None:
         """Add sim_id to gen_specs persis_in if generator output contains sim_id (gest-api style generators only)"""
@@ -418,27 +475,144 @@ class Manager:
             if "sim_id" not in self.gen_specs["persis_in"]:
                 self.gen_specs["persis_in"].append("sim_id")
 
+    def _find_cache_match(self, work_row: int, cache: npt.NDArray, new_dtype: np.dtype) -> int:
+        """Return the index of the first cache row that matches the work row for all outbound sim fields.
+
+        Vectorizes the comparison across the full cache axis per field, short-circuiting as soon
+        as any field eliminates all remaining candidates.  Returns -1 when no match is found.
+        """
+        mask = np.ones(len(cache), dtype=bool)
+        for f in np.dtype(new_dtype).names:
+            cf = cache[f]
+            hf = self.hist.H[f][work_row]
+            try:
+                atol = self.libE_specs.get("cache_tolerances", {}).get(f, 0.0)
+                if cf.ndim == 1:
+                    mask &= np.isclose(cf, hf, rtol=0.0, atol=atol)
+                else:
+                    mask &= np.all(np.isclose(cf, hf, rtol=0.0, atol=atol), axis=tuple(range(1, cf.ndim)))
+            except (TypeError, ValueError):
+                # object or non-numeric dtype: fall back to element-wise equality
+                mask &= np.array([c == hf for c in cf])
+            if not mask.any():
+                return -1
+        return int(np.argmax(mask)) if mask.any() else -1
+
+    def _update_local_entry_from_cache(
+        self, cache_row: npt.NDArray, work_row: int, new_dtype: np.dtype, w: int, dtype_with_idx: np.dtype
+    ) -> npt.NDArray:
+        """Create a local record for a cached result."""
+        from_cache_entry = np.empty(1, dtype=dtype_with_idx)
+        from_cache_entry["H_row"] = work_row  # log this for later checking if outbound rows are already cached
+        from_cache_entry["worker_id"] = w  # used to simulate the worker sending back work that actually came from cache
+        for field in cache_row.dtype.names:
+            from_cache_entry[field] = cache_row[field]
+        return from_cache_entry
+
+    def _cache_scan(
+        self, cache: npt.NDArray, Work: dict, w: int, dtype_with_idx: np.dtype, new_dtype: np.dtype
+    ) -> list[int]:
+        """
+        Check work rows against the cache and return the rows with cached results.
+
+        Each H_row in the work order is compared against the full cache array in a vectorized
+        manner (one NumPy operation per field across all cache rows) rather than iterating over
+        cache rows one at a time.  A set tracks already-matched rows for O(1) membership tests.
+        """
+        self.cache_timer = Timer()
+        matches = []
+        entries = []
+        # worker_id == 0 means an uninitialised (blank) slot; filter those out.
+        # H_row 0 is a valid row index so we cannot use >= 0 as the sentinel.
+        seen_rows: set[int] = (
+            set(self.from_cache["H_row"][self.from_cache["worker_id"] > 0]) if self.from_cache is not None else set()
+        )
+        with self.cache_timer:
+            for work_row in Work["libE_info"]["H_rows"]:  # used to compare H entries against the cache
+                if work_row in seen_rows:
+                    continue
+                match_idx = self._find_cache_match(work_row, cache, new_dtype)
+                if match_idx >= 0:
+                    entries.append(
+                        self._update_local_entry_from_cache(cache[match_idx], work_row, new_dtype, w, dtype_with_idx)
+                    )
+                    matches.append(work_row)
+                    seen_rows.add(work_row)
+        if entries:
+            new_entries = np.concatenate(entries)
+            self.from_cache = new_entries if self.from_cache is None else np.concatenate((self.from_cache, new_entries))
+            self.cache_hit = True
+        return matches
+
+    def _update_state_from_cache(self, Work: dict, work_rows: npt.NDArray, w: int, new_dtype: np.dtype) -> None:
+        """Retrieve saved cache from history, create local record-array qof matching cache entries.
+
+        The `from_cache` local record contains cache entries and the workerID and H_rows they are associated with, had
+        they been sent to a worker.
+
+        Cache entries *must* be associated with the preempted outbound worker and H_rows because those values
+        are always associated with actual inbound results. Later on, when we iterate over the cache for entries that
+        could've been sent to a worker (but weren't), we'll process that entry as though it came from that worker,
+        with those H_rows.
+        """
+
+        cache = self.hist.get_shelved_sims()
+
+        # our local record resembles the cache, but additionally with the worker_id and H_row from the alloc_f
+        dtype_with_idx = np.dtype(cache.dtype.descr + np.dtype([("H_row", int), ("worker_id", int)]).descr)
+
+        return self._cache_scan(cache, Work, w, dtype_with_idx, new_dtype)
+
     def _send_work_order(self, Work: dict, w: int) -> None:
         """Sends an allocation function order to a worker"""
         logger.debug(f"Manager sending work unit to worker {w}")
 
+        work_rows = Work["libE_info"]["H_rows"]
+        new_dtype = [(name, self.hist.H.dtype.fields[name][0]) for name in Work["H_fields"]]
+
+        cached_rows = set()
+        if self.use_cache and Work["tag"] == EVAL_SIM_TAG and len(work_rows) and self.hist.cache_set:
+            cached_rows = set(self._update_state_from_cache(Work, work_rows, w, new_dtype))
+
         if self.resources:
             self._set_resources(Work, w)
 
-        self.wcomms[w].send(Work["tag"], Work)
-
         if Work["tag"] == EVAL_GEN_TAG:
             self.W[w]["gen_started_time"] = time.time()
+            self.wcomms[w].send(Work["tag"], Work)
 
-        work_rows = Work["libE_info"]["H_rows"]
         work_name = calc_type_strings[Work["tag"]]
-        logger.debug(f"Manager sending {work_name} work to worker {w}. Rows {extract_H_ranges(Work) or None}")
+        if self.cache_hit:
+            logger.debug(
+                f"Manager retrieved {work_name} work for worker {w} from cache. Rows {extract_H_ranges(Work) or None}"
+            )
+        else:
+            logger.debug(f"Manager sending {work_name} work to worker {w}. Rows {extract_H_ranges(Work) or None}")
+
+        Work_to_send = Work
+        if cached_rows:
+            work_rows = [row for row in work_rows if row not in cached_rows]
+            if not work_rows and Work["tag"] == EVAL_SIM_TAG:
+                logger.debug("Manager skipping sending *all* work to worker %s due to cache", w)
+                return
+            Work_to_send = Work.copy()
+            Work_to_send["libE_info"] = Work["libE_info"].copy()
+            Work_to_send["libE_info"]["H_rows"] = work_rows
+
+        if Work["tag"] == PERSIS_STOP:
+            # Always send the PERSIS_STOP meta-message, even with zero work_rows, so a
+            # persistent worker's blocking recv() is unblocked. Otherwise a final_gen_send
+            # with nothing left to forward (e.g., a service_mode idle shutdown) leaves the
+            # worker waiting on a message that never arrives.
+            self.wcomms[w].send(Work["tag"], Work_to_send)
+
         if len(work_rows):
-            new_dtype = [(name, self.hist.H.dtype.fields[name][0]) for name in Work["H_fields"]]
             H_to_be_sent = np.empty(len(work_rows), dtype=new_dtype)
             for i, row in enumerate(work_rows):
                 H_to_be_sent[i] = repack_fields(self.hist.H[Work["H_fields"]][row])
 
+            if Work["tag"] == EVAL_SIM_TAG:
+                self.wcomms[w].send(Work["tag"], Work_to_send)
             self.wcomms[w].send(0, H_to_be_sent)
 
     def _update_state_on_alloc(self, Work: dict, w: int):
@@ -460,13 +634,34 @@ class Manager:
 
     # --- Handle incoming messages from workers
 
-    def _receive_from_workers(self, persis_info: dict) -> dict:
-        """Receives calculation output from workers. Loops over all
+    def _receive_from_workers_or_cache(self, persis_info: dict) -> dict:
+        """
+        Two stage process of handling either:
+        1. Messages that could've been sent to a worker, but are already in the cache.
+        2. Messages that have been sent by a worker.
+
+        1.
+        If the cache is not empty, the cache is scanned for messages that could've been sent.
+        Messages are processed as though they came from their corresponding worker. The local
+        record of the cache is then cleared to prevent duplicate processing.
+
+        2.
+        Receives calculation output from workers. Loops over all
         active workers and probes to see if worker is ready to
         communticate. If any output is received, all other workers are
         looped back over.
         """
         time.sleep(0.0001)  # Critical for multiprocessing performance
+
+        # Process messages from the cache
+        if self.cache_hit:
+            self.cache_hit = False
+            for w in np.unique(self.from_cache["worker_id"]):
+                if w > 0:  # actual cache entry - not blank. assuming w0 gets no sim work
+                    self._handle_msg_from_worker(persis_info, w, process_cache=True)
+            self.from_cache = None
+
+        # Process messages from workers
         new_stuff = True
         while new_stuff:
             new_stuff = False
@@ -490,13 +685,11 @@ class Manager:
         if calc_status in [FINISHED_PERSISTENT_SIM_TAG, FINISHED_PERSISTENT_GEN_TAG]:
             final_data = D_recv.get("calc_out", None)
             if isinstance(final_data, np.ndarray):
-                if calc_status is FINISHED_PERSISTENT_GEN_TAG and self.libE_specs.get("use_persis_return_gen", False):
+                if calc_status is FINISHED_PERSISTENT_GEN_TAG:
                     self._ensure_sim_id_in_persis_in(final_data)
                     self.hist.update_history_x_in(w, final_data, self.W[w]["gen_started_time"])
-                elif calc_status is FINISHED_PERSISTENT_SIM_TAG and self.libE_specs.get("use_persis_return_sim", False):
+                elif calc_status is FINISHED_PERSISTENT_SIM_TAG:
                     self.hist.update_history_f(D_recv, self.kill_canceled_sims)
-                else:
-                    logger.info(_PERSIS_RETURN_WARNING)
             self.W[w]["persis_state"] = 0
             if self.W[w]["active_recv"]:
                 self.W[w]["active"] = 0
@@ -537,11 +730,34 @@ class Manager:
         if D_recv.get("persis_info"):
             persis_info.setdefault(int(w), {}).update(D_recv["persis_info"])
 
-    def _handle_msg_from_worker(self, persis_info: dict, w: int) -> None:
-        """Handles a message from worker w"""
+    def _create_simulated_D_recv(self, w: int) -> dict:
+        """Create a simulated worker message containing the cache entry instead of a message from a worker."""
+
+        cache_entry_by_worker = self.from_cache[self.from_cache["worker_id"] == w]
+        D_recv = {
+            "calc_out": cache_entry_by_worker[[name[0] for name in self.sim_specs["out"]]],
+            "libE_info": {
+                "H_rows": cache_entry_by_worker["H_row"],
+                "workerID": w,
+            },
+            "calc_status": CACHE_RETRIEVE,
+            "calc_type": 1,
+        }
+        return D_recv
+
+    def _handle_msg_from_worker(self, persis_info: dict, w: int, process_cache: bool = False) -> None:
+        """Handles a message from worker w.
+
+        If processing from the cache, create a simulated worker message containing
+        the cache entry.
+        """
         try:
-            msg = self.wcomms[w].recv()
-            tag, D_recv = msg
+            if process_cache:
+                D_recv = self._create_simulated_D_recv(w)
+                enum_desc, calc_id = Worker._extract_debug_data(1, D_recv)
+            else:
+                msg = self.wcomms[w].recv()
+                tag, D_recv = msg
         except CommFinishedException:
             logger.debug(f"Finalizing message from Worker {w}")
             return
@@ -553,16 +769,33 @@ class Manager:
                 self._kill_workers()
                 raise WorkerException(f"Received error message from worker {w}", D_recv.msg, D_recv.exc)
         elif isinstance(D_recv, logging.LogRecord):
-            logger.vdebug(f"Manager received a log message from worker {w}")
+            logger.vdebug(f"Manager received a log message from worker {w}")  # type: ignore[attr-defined]
             logging.getLogger(D_recv.name).handle(D_recv)
         else:
-            logger.debug(f"Manager received data message from worker {w}")
-            self._update_state_on_worker_msg(persis_info, D_recv, w)
+            if process_cache:
+                logger.debug(f"Manager retrieved cached message redirected from worker {w}")
+                calc_msg = f"""{enum_desc} {calc_id}: {"sim"} {self.cache_timer}"""
+                calc_msg += f" Status: {calc_status_strings[CACHE_RETRIEVE]}"
+                logging.getLogger(LogConfig.config.stats_name).info(calc_msg)  # libE_stats
+                self.hist.update_history_f(D_recv, self.kill_canceled_sims)
+                outstanding = self.hist.H["sim_started"] & ~self.hist.H["sim_ended"] & (self.hist.H["sim_worker"] == w)
+                if not np.any(outstanding):
+                    self.W[w]["active"] = 0
+                    self._freeup_resources(w)
+            else:
+                logger.debug(f"Manager received data message from worker {w}")
+                self._update_state_on_worker_msg(persis_info, D_recv, w)
 
     def _kill_cancelled_sims(self) -> None:
         """Send kill signals to any sims marked as cancel_requested"""
 
-        if self.kill_canceled_sims:
+        if self.kill_canceled_sims and self.libE_specs.get("_gc_only"):
+            H = self.hist.H
+            for future, (rows, _, _) in self._gc_futures.items():
+                if not future.done() and np.all(H["cancel_requested"][rows] & ~H["kill_sent"][rows]):
+                    H["kill_sent"][rows] = True
+                    GCSession.cancel(future)
+        elif self.kill_canceled_sims:
             inds_to_check = np.arange(self.hist.last_ended + 1, self.hist.last_started + 1)
 
             kill_sim = (
@@ -578,13 +811,14 @@ class Manager:
                 logger.debug(f"Manager sending kill signals to H indices {kill_sim_rows}")
                 kill_ids = self.hist.H["sim_id"][kill_sim_rows]
                 kill_on_workers = self.hist.H["sim_worker"][kill_sim_rows]
+
                 for w in kill_on_workers:
                     self.wcomms[w].send(STOP_TAG, MAN_SIGNAL_KILL)
                     self.hist.H["kill_sent"][kill_ids] = True
 
     # --- Handle termination
 
-    def _final_receive_and_kill(self, persis_info: dict) -> (dict, int, int):
+    def _final_receive_and_kill(self, persis_info: dict) -> tuple[dict, int, int]:
         """
         Tries to receive from any active workers.
 
@@ -593,7 +827,24 @@ class Manager:
         data) and a kill signal is sent.
         """
 
-        # Send a handshake signal to each persistent worker.
+        self._stop_persistent_workers(persis_info)
+
+        exit_flag = 0
+        while (any(self.W["active"]) or any(self.W["persis_state"])) and exit_flag == 0:
+            persis_info = self._receive_from_workers_or_cache(persis_info)
+            if self.term_test(logged=False) == 2:
+                if not any(self.W["persis_state"]):
+                    if any(self.W["active"]):
+                        logger.manager_warning(_WALLCLOCK_MSG_ACTIVE)  # type: ignore
+                    else:
+                        logger.manager_warning(_WALLCLOCK_MSG_ALL_RETURNED)  # type: ignore
+                    exit_flag = 2
+            if self.WorkerExc:
+                exit_flag = 1
+
+        return self._finish_shutdown(persis_info, exit_flag)
+
+    def _stop_persistent_workers(self, persis_info: dict) -> None:
         if any(self.W["persis_state"]):
             for w in self.W["worker_id"][self.W["persis_state"] > 0]:
                 logger.debug(f"Manager sending PERSIS_STOP to worker {w}")
@@ -615,20 +866,7 @@ class Manager:
                     self.W[w]["active"] = self.W[w]["persis_state"]
                 self.persis_pending.append(w)
 
-        exit_flag = 0
-        while (any(self.W["active"]) or any(self.W["persis_state"])) and exit_flag == 0:
-            persis_info = self._receive_from_workers(persis_info)
-            if self.term_test(logged=False) == 2:
-                # Elapsed Wallclock has expired
-                if not any(self.W["persis_state"]):
-                    if any(self.W["active"]):
-                        logger.manager_warning(_WALLCLOCK_MSG_ACTIVE)
-                    else:
-                        logger.manager_warning(_WALLCLOCK_MSG_ALL_RETURNED)
-                    exit_flag = 2
-            if self.WorkerExc:
-                exit_flag = 1
-
+    def _finish_shutdown(self, persis_info: dict, exit_flag: int) -> tuple[dict, int, int]:
         self._init_every_k_save(complete=self.libE_specs["save_H_on_completion"])
         self._kill_workers()
         self._clean_up_thread()
@@ -648,6 +886,8 @@ class Manager:
     def _get_alloc_libE_info(self) -> dict:
         """Selected statistics useful for alloc_f"""
 
+        cache = self.hist.get_shelved_sims() if self.hist.cache_set else []
+
         return {
             "any_idle_workers": any(self.W["active"] == 0),
             "exit_criteria": self.exit_criteria,
@@ -661,7 +901,9 @@ class Manager:
             "use_resource_sets": self.use_resource_sets,
             "gen_num_procs": self.gen_num_procs,
             "gen_num_gpus": self.gen_num_gpus,
-            "gen_on_manager": self.libE_specs.get("gen_on_manager", False),
+            "gen_on_worker": self.libE_specs.get("gen_on_worker", False),
+            "cache": cache,
+            "hist": self.hist,
         }
 
     def _alloc_work(self, H: npt.NDArray, persis_info: dict) -> dict:
@@ -696,18 +938,230 @@ class Manager:
 
         return output
 
+    def _init_gc(self) -> None:
+        sim_f = self.sim_specs["sim_f"]
+        self._gc_nparams = len(inspect.signature(sim_f).parameters)
+        self._gc_executor, self._gc_fid = GCSession.get_or_create(self.sim_specs["globus_compute_endpoint"], sim_f)
+        self._gc_futures: dict[concurrent.futures.Future, tuple[npt.NDArray, int, dict]] = {}
+        self._gc_failed = False
+
+    def _gc_cached_batch(self, rows: npt.NDArray, dtype: np.dtype) -> npt.NDArray | None:
+        if not self.hist.cache_set or not dtype.names:
+            return None
+
+        cache = self.hist.get_shelved_sims()
+        output_fields = [name for name, *_ in self.sim_specs["out"]]
+        if not output_fields or not set((*dtype.names, *output_fields)).issubset(cache.dtype.names):
+            return None
+
+        matches = []
+        for row in rows:
+            match = self._find_cache_match(row, cache, dtype)
+            if match < 0:
+                return None
+            matches.append(match)
+        return cache[output_fields][matches]
+
+    def _gc_submit(self, work: dict, w: int, persis_info: dict) -> None:
+        info = work["libE_info"]
+        if w == 0 or info.get("persistent") or info.get("active_recv"):
+            raise ValueError("Globus Compute requires non-persistent simulations on virtual workers")
+
+        rows = np.atleast_1d(np.asarray(info["H_rows"], dtype=int))
+        if not len(rows):
+            raise ValueError("Globus Compute simulation work orders must contain history rows")
+        if "sim_max" in self.exit_criteria:
+            remaining = self.exit_criteria["sim_max"] + self.hist.sim_started_offset - self.hist.sim_started_count
+            rows = rows[:remaining]
+
+        calc_in = repack_fields(self.hist.H[work["H_fields"]][rows]) if work["H_fields"] else np.empty(len(rows), [])
+        libE_info = dict(info, H_rows=rows, comm=None, workerID=w)
+        libE_info.pop("executor", None)
+        p_info = work.get("persis_info") or {}
+        args = (calc_in, p_info, self.sim_specs, libE_info)[: self._gc_nparams]
+        self._update_state_on_alloc({**work, "libE_info": libE_info}, w)
+        cached = self._gc_cached_batch(rows, calc_in.dtype)
+        if cached is not None:
+            logger.debug("Globus Compute cache hit for history rows %s", rows)
+            self._gc_record_result(persis_info, rows, w, cached, {}, CACHE_RETRIEVE)
+            return
+        try:
+            future = self._gc_executor.submit_to_registered_function(self._gc_fid, args=args)
+        except Exception as exc:
+            self._gc_record_failure(persis_info, rows, w, exc)
+        else:
+            self._gc_futures[future] = (rows, w, p_info)
+
+    @staticmethod
+    def _normalize_gc_result(result, p_info):
+        if isinstance(result, (tuple, list)):
+            if len(result) == 3:
+                return tuple(result)
+            if len(result) == 2:
+                if isinstance(result[1], (int, str, np.integer)):
+                    return result[0], p_info, result[1]
+                return result[0], result[1], WORKER_DONE
+            if len(result) == 1:
+                return result[0], p_info, WORKER_DONE
+            raise ValueError("Expected a simulation result or a tuple of up to three items")
+        return result, p_info, WORKER_DONE
+
+    def _gc_record_result(self, persis_info, rows, w, out, p_info, status):
+        self.hist.H["sim_status"][rows] = status
+        if status in (TASK_FAILED, TASK_FAILED_TO_START):
+            self._gc_failed = True
+            out = None
+        self._update_state_on_worker_msg(
+            persis_info,
+            {
+                "calc_type": EVAL_SIM_TAG,
+                "calc_status": status,
+                "calc_out": out,
+                "libE_info": {
+                    "H_rows": rows,
+                    "cache_result": status == WORKER_DONE
+                    and bool(self.sim_specs["out"])
+                    and out is not None
+                    and all(name in out.dtype.names for name, *_ in self.sim_specs["out"]),
+                },
+                "persis_info": p_info,
+            },
+            w,
+        )
+
+    def _gc_record_failure(self, persis_info, rows, w, exc):
+        logger.error("Globus Compute task failed for history rows %s: %s", rows, exc)
+        self._gc_record_result(persis_info, rows, w, None, {}, TASK_FAILED)
+
+    def _gc_collect_futures(self, persis_info):
+        for future in [f for f in self._gc_futures if f.done()]:
+            rows, w, p_info = self._gc_futures.pop(future)
+            if future.cancelled():
+                status = MAN_SIGNAL_KILL if self.hist.H["kill_sent"][rows].all() else TASK_FAILED
+                self._gc_record_result(persis_info, rows, w, None, {}, status)
+                continue
+            try:
+                out, p_info, status = self._normalize_gc_result(future.result(), p_info)
+                if out is not None and (
+                    not isinstance(out, np.ndarray) or out.dtype.names is None or out.shape != rows.shape
+                ):
+                    raise ValueError("Expected one structured-array result row per input row")
+                if p_info is not None and not isinstance(p_info, dict):
+                    raise TypeError("Expected simulator persis_info to be a dictionary or None")
+                if not isinstance(status, (int, str, np.integer)) or status in (
+                    FINISHED_PERSISTENT_GEN_TAG,
+                    FINISHED_PERSISTENT_SIM_TAG,
+                ):
+                    raise ValueError("Invalid status from a non-persistent Globus Compute simulator")
+            except Exception as exc:
+                self._gc_record_failure(persis_info, rows, w, exc)
+            else:
+                self._gc_record_result(persis_info, rows, w, out, p_info, status)
+
+    def _run_gc_only(self, persis_info: dict) -> tuple[dict, int, int]:
+        aborting = True
+        try:
+            while not self.term_test():
+                self._kill_cancelled_sims()
+                self._gc_collect_futures(persis_info)
+                while self.wcomms[0].mail_flag():
+                    self._handle_msg_from_worker(persis_info, 0)
+                self._init_every_k_save()
+
+                if self.term_test():
+                    break
+                work, persis_info, flag = self._alloc_work(self.hist.trim_H(), persis_info)
+                if flag:
+                    break
+
+                for w, order in work.items():
+                    if self._sim_max_given():
+                        break
+                    self._check_work_order(order, w)
+                    if order["tag"] == EVAL_GEN_TAG:
+                        if w != 0:
+                            raise ValueError("Globus Compute generators must run on worker 0")
+                        self._send_work_order(order, w)
+                        self._update_state_on_alloc(order, w)
+                    elif order["tag"] == EVAL_SIM_TAG:
+                        self._gc_submit(order, w, persis_info)
+                    else:
+                        raise ValueError(f"Unsupported Globus Compute work order tag: {order['tag']}")
+
+                if not (work or self.term_test(logged=False) or self.W["active"].any()):
+                    raise AssertionError("alloc_f did not return any work, although all workers are idle.")
+                time.sleep(0.001)
+            aborting = False
+        except WorkerException as exc:
+            report_worker_exc(exc)
+            raise LoggedException(exc.args[0], exc.args[1]) from None
+        finally:
+            result = self._gc_final_receive_and_kill(persis_info, aborting)
+            self.wcomms = []
+            sys.stdout.flush()
+            sys.stderr.flush()
+        return result
+
+    def _gc_final_receive_and_kill(self, persis_info: dict, aborting: bool) -> tuple[dict, int, int]:
+        timeout = self.libE_specs["worker_timeout"]
+        deadline = None if timeout is None else time.monotonic() + timeout
+        wallclock_max = self.exit_criteria.get("wallclock_max")
+        while True:
+            self._gc_collect_futures(persis_info)
+            wallclock_expired = wallclock_max is not None and self.term_test_wallclock(wallclock_max)
+            if (
+                aborting
+                or wallclock_expired
+                or not self._gc_futures
+                or (deadline is not None and time.monotonic() >= deadline)
+            ):
+                break
+            time.sleep(0.001)
+
+        timed_out = bool(self._gc_futures) or wallclock_expired
+        for future, (rows, w, _) in list(self._gc_futures.items()):
+            if future.done():
+                continue
+            self.hist.H["kill_sent"][rows] = True
+            if GCSession.cancel(future) or future.done():
+                continue
+            self.hist.H["sim_status"][rows] = WORKER_KILL_ON_TIMEOUT
+            self.W[w]["active"] = 0
+            logger.warning("Stopped waiting for Globus Compute history rows %s; remote work may still finish", rows)
+            del self._gc_futures[future]
+        self._gc_collect_futures(persis_info)
+
+        exit_flag = 2 if timed_out else int(self._gc_failed)
+        try:
+            if not self.WorkerExc:
+                while self.wcomms[0].mail_flag():
+                    self._handle_msg_from_worker(persis_info, 0)
+                self._stop_persistent_workers(persis_info)
+                while self.persis_pending:
+                    if self.wcomms[0].mail_flag():
+                        self._handle_msg_from_worker(persis_info, 0)
+                    else:
+                        time.sleep(0.001)
+        finally:
+            self.hist.save_cache()
+            result = self._finish_shutdown(persis_info, exit_flag)
+        return result
+
     # --- Main loop
 
-    def run(self, persis_info: dict) -> (dict, int, int):
+    def run(self, persis_info: dict) -> tuple[dict, int, int]:
         """Runs the manager"""
         logger.debug(f"Manager initiated on node {socket.gethostname()}")
         logger.info(f"Manager exit_criteria: {self.exit_criteria}")
+
+        if self.libE_specs.get("_gc_only"):
+            return self._run_gc_only(persis_info)
 
         # Continue receiving and giving until termination test is satisfied
         try:
             while not self.term_test():
                 self._kill_cancelled_sims()
-                persis_info = self._receive_from_workers(persis_info)
+                persis_info = self._receive_from_workers_or_cache(persis_info)
                 Work, persis_info, flag = self._alloc_work(self.hist.trim_H(), persis_info)
                 if flag:
                     break
@@ -718,9 +1172,23 @@ class Manager:
                     self._check_work_order(Work[w], w)
                     self._send_work_order(Work[w], w)
                     self._update_state_on_alloc(Work[w], w)
-                assert self.term_test() or any(
-                    self.W["active"] != 0
-                ), "alloc_f did not return any work, although all workers are idle."
+                if not (self.term_test() or any(self.W["active"] != 0)):
+                    if self.libE_specs.get("service_mode"):
+                        # Service mode: external producer may have nothing
+                        # to dispatch right now. Throttle and re-poll instead
+                        # of asserting (which would treat this as deadlock).
+                        idle_timeout = self.libE_specs.get("service_mode_idle_timeout")
+                        if idle_timeout is not None:
+                            if self._service_idle_start is None:
+                                self._service_idle_start = time.time()
+                            elif time.time() - self._service_idle_start > idle_timeout:
+                                logger.info(f"service_mode idle for {idle_timeout}s with no work, exiting")
+                                break
+                        time.sleep(0.1)
+                        continue
+                    raise AssertionError("alloc_f did not return any work, although all workers are idle.")
+                # work was dispatched OR workers active OR terminating — reset idle clock
+                self._service_idle_start = None
         except WorkerException as e:
             report_worker_exc(e)
             raise LoggedException(e.args[0], e.args[1]) from None
@@ -728,9 +1196,10 @@ class Manager:
             logger.error(traceback.format_exc())
             raise LoggedException(e.args) from None
         finally:
+            self.hist.save_cache()
             # Return persis_info, exit_flag, elapsed time
             result = self._final_receive_and_kill(persis_info)
-            self.wcomms = None
+            self.wcomms = []
             sys.stdout.flush()
             sys.stderr.flush()
         return result

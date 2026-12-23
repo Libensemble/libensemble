@@ -1,22 +1,33 @@
-import random
 import warnings
 from pathlib import Path
 
+import numpy as np
 import pydantic
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
-from libensemble.alloc_funcs.give_sim_work_first import give_sim_work_first
+from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens
+from libensemble.utils.validators import (
+    check_exit_criteria,
+    check_H0,
+    check_input_dir_exists,
+    check_inputs_exist,
+    check_provided_ufuncs,
+    check_set_gen_specs_from_variables,
+    check_valid_comms_type,
+    check_valid_in,
+    check_valid_out,
+    enable_save_H_when_every_K,
+    set_calc_dirs_on_input_dir,
+    set_default_comms,
+    set_platform_specs_to_class,
+    set_workflow_dir,
+)
 
 __all__ = ["SimSpecs", "GenSpecs", "AllocSpecs", "ExitCriteria", "LibeSpecs", "_EnsembleSpecs"]
 
 # Deal with false warning https://github.com/pydantic/pydantic/issues/8677
 if pydantic.__version__ == "2.6.0":
     warnings.filterwarnings("ignore", message="Pydantic serializer warnings:")
-
-
-"""
-Pydantic-version agnostic
-"""
 
 
 def _get_dtype(field, name: str):
@@ -64,6 +75,10 @@ class SimSpecs(BaseModel):
     Specifications for configuring a Simulation Function.
     """
 
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, populate_by_name=True, extra="forbid", validate_assignment=True
+    )
+
     sim_f: object = None
     """
     Python function matching the ``sim_f`` interface. Evaluates parameters
@@ -72,8 +87,8 @@ class SimSpecs(BaseModel):
 
     simulator: object | None = None
     """
-    A pre-initialized simulator object or callable in gest-api format.
-    When provided, sim_f defaults to gest_api_sim wrapper.
+    A callable (function) in gest-api format.
+    When provided, ``sim_f`` defaults to the ``gest_api_sim`` wrapper.
     """
 
     inputs: list[str] | None = Field(default=[], alias="in")
@@ -100,9 +115,10 @@ class SimSpecs(BaseModel):
 
     globus_compute_endpoint: str | None = ""
     """
-    A Globus Compute (https://www.globus.org/compute) ID corresponding to an active endpoint on a remote system.
-    libEnsemble's workers will submit simulator function instances to this endpoint instead of
-    calling them locally.
+    ID of an active Globus Compute endpoint. When set, the manager submits non-persistent
+    simulations directly to the endpoint, with no local simulation workers or local resource
+    manager. The generator stays local. Requires ``globus-compute-sdk``.
+    See :ref:`gc_only_mode`.
     """
 
     threaded: bool | None = False
@@ -121,6 +137,14 @@ class SimSpecs(BaseModel):
     A VOCS object. If provided and inputs/outputs are not explicitly set,
     they will be automatically derived from VOCS.
     """
+
+    @field_validator("outputs")
+    def check_valid_out(cls, v):
+        return check_valid_out(cls, v)
+
+    @field_validator("inputs", "persis_in")
+    def check_valid_in(cls, v):
+        return check_valid_in(cls, v)
 
     @model_validator(mode="after")
     def set_fields_from_vocs(self):
@@ -157,18 +181,27 @@ class SimSpecs(BaseModel):
 
 class GenSpecs(BaseModel):
     """
-    Specifications for configuring a Generator Function.
+    Specifications for configuring a Generator.
+    """
+
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, populate_by_name=True, extra="forbid", validate_assignment=True
+    )
+
+    generator: object | None = None
+    """
+    A pre-initialized generator object. Produces parameters for evaluation by a
+    simulator function, and makes decisions based on simulator function output.
+
+    These inherit from the `gest-api`
+    (https://github.com/campa-consortium/gest-api) base class. Recommended over
+    the classic ``gen_f`` interface.
     """
 
     gen_f: object | None = None
     """
     Python function matching the ``gen_f`` interface. Produces parameters for evaluation by a
     simulator function, and makes decisions based on simulator function output.
-    """
-
-    generator: object | None = None
-    """
-    A pre-initialized generator object.
     """
 
     inputs: list[str] | None = Field(default=[], alias="in")
@@ -191,29 +224,40 @@ class GenSpecs(BaseModel):
     Also used to construct libEnsemble's history array.
     """
 
-    globus_compute_endpoint: str | None = ""
-    """
-    A Globus Compute (https://www.globus.org/compute) ID corresponding to an active endpoint on a remote system.
-    libEnsemble's workers will submit generator function instances to this endpoint instead of
-    calling them locally.
-    """
-
     initial_batch_size: int = 0
     """
-    Number of initial points to request that the generator create. If zero, falls back to ``batch_size``.
-    If both options are zero, defaults to the number of workers.
+    Initial sample size.
+    For standardized generators, this is the number of initial points to request that the
+    generator create. If zero, falls back to ``batch_size``.
+    For persistent generators, this is the number of points evaluated before switching
+    from batch return to asynchronous return (if ``async_return`` is True).
 
-    Note: Certain generators included with libEnsemble decide
-    batch sizes via ``gen_specs["user"]`` or other methods.
+    Note: Certain generators included with libEnsemble decide batch sizes via
+    ``gen_specs["user"]`` or other methods.
     """
 
     batch_size: int = 0
     """
     Number of points to generate in each batch. If zero, falls back to the number of
     completed evaluations most recently told to the generator.
+    """
 
-    Note: Certain generators included with libEnsemble decide
-    batch sizes via ``gen_specs["user"]`` or other methods.
+    initial_sample_method: str | object | None = None
+    """
+    Method for producing initial sample points before starting the generator.
+    If None (default), the generator is responsible for producing its own initial
+    sample via ``suggest()``. May be set to either:
+
+    - a string naming a built-in sampler — currently ``"uniform"`` or
+      ``"latin_hypercube"`` — which libEnsemble instantiates with the VOCS, or
+    - a pre-constructed sampler instance (any object with a ``suggest()`` method,
+      typically a ``LibensembleGenerator`` subclass from ``gen_classes.sampling``).
+      Use this form when you need to pass extra constructor arguments
+      (``random_seed``, ``max_resource_sets``, ``components``, etc.) or want to
+      use a custom sampler.
+
+    libEnsemble draws ``initial_batch_size`` points from the sampler, evaluates
+    them, and ingests the results into the generator before optimization begins.
     """
 
     threaded: bool | None = False
@@ -233,6 +277,44 @@ class GenSpecs(BaseModel):
     they will be automatically derived from VOCS.
     """
 
+    num_active_gens: int = 1
+    """
+    Maximum number of persistent generators to start.
+    Only used if using the ``only_persistent_gens`` allocation function (the default).
+    """
+
+    async_return: bool = False
+    """
+    Return results to generator one-at-a-time as they come in (after sample). Default of False
+    implies batch return.
+    Only used if using the ``only_persistent_gens`` allocation function (the default).
+    """
+
+    active_recv_gen: bool = False
+    """
+    Initialize generator in active-receive mode. The generator can receive results
+    even if it's not ready to produce new points.
+    Only used if using the ``only_persistent_gens`` allocation function (the default).
+    """
+
+    batch_evaluate_same_priority: bool = False
+    """
+    Pass all points with the same priority value as a batch to a single simulator call.
+    """
+
+    alt_type: bool = False
+    """
+    Enable specialized allocator behavior for ``only_persistent_gens``.
+    """
+
+    @field_validator("outputs")
+    def check_valid_out(cls, v):
+        return check_valid_out(cls, v)
+
+    @field_validator("inputs", "persis_in")
+    def check_valid_in(cls, v):
+        return check_valid_in(cls, v)
+
     @model_validator(mode="after")
     def set_fields_from_vocs(self):
         """Set persis_in and outputs from VOCS if vocs is provided and fields are not set."""
@@ -247,6 +329,11 @@ class GenSpecs(BaseModel):
                     persis_in_fields.extend(list(obj.keys()))
             self.persis_in = persis_in_fields
 
+        internal_fields = getattr(self.generator, "internal_fields", []) if self.generator is not None else []
+        self.persis_in[:] = [field for field in self.persis_in if field not in internal_fields]
+        if self.inputs:
+            self.inputs[:] = [field for field in self.inputs if field not in internal_fields]
+
         # Set inputs: same as persis_in for gest-api generators (needed for H0 ingestion)
         if not self.inputs and self.generator is not None:
             self.inputs = self.persis_in
@@ -257,9 +344,28 @@ class GenSpecs(BaseModel):
             for attr in ["variables", "constants"]:
                 if obj := getattr(self.vocs, attr, None):
                     for name, field in obj.items():
+                        if name in internal_fields:
+                            continue
                         dtype = _get_dtype(field, name)
                         out_fields.append(_convert_dtype_to_output_tuple(name, dtype))
             self.outputs = out_fields
+
+        if self.outputs:
+            self.outputs[:] = [field for field in self.outputs if field[0] not in internal_fields]
+
+        # Merge in additional public fields returned by the generator.
+        if self.generator is not None and hasattr(self.generator, "gen_specs"):
+            internal_fields = getattr(self.generator, "internal_fields", [])
+            gen_out = self.generator.gen_specs.get("out", [])
+            mapped_vars = getattr(self.generator, "variables_mapping", {})
+            existing_names = {f[0] for f in self.outputs}
+            for field in gen_out:
+                if field[0] in internal_fields or field[0] in existing_names:
+                    continue
+                if field[0] in mapped_vars and all(v in existing_names for v in mapped_vars[field[0]]):
+                    continue
+                self.outputs.append(field)
+                existing_names.add(field[0])
 
         # Add _id field if generator returns_id is True
         if self.generator is not None and getattr(self.generator, "returns_id", False):
@@ -272,7 +378,29 @@ class GenSpecs(BaseModel):
             if "_id" not in self.persis_in:
                 self.persis_in.append("_id")
 
+        # Set user["lb"]/["ub"] from VOCS continuous variables (for legacy generators
+        # that read bounds from gen_specs["user"]). Skip variables without a ``.domain``
+        # attribute (e.g., DiscreteVariable). Do not overwrite user-provided values.
+        if self.user is None:
+            self.user = {}
+        if "lb" not in self.user or "ub" not in self.user:
+            lbs, ubs = [], []
+            for _name, var in (getattr(self.vocs, "variables", None) or {}).items():
+                domain = getattr(var, "domain", None)
+                if domain is not None and len(domain) == 2:
+                    lbs.append(domain[0])
+                    ubs.append(domain[1])
+            if lbs:
+                if "lb" not in self.user:
+                    self.user["lb"] = np.array(lbs, dtype=float)
+                if "ub" not in self.user:
+                    self.user["ub"] = np.array(ubs, dtype=float)
+
         return self
+
+    @model_validator(mode="after")
+    def check_set_gen_specs_from_variables(self):
+        return check_set_gen_specs_from_variables(self)
 
 
 class AllocSpecs(BaseModel):
@@ -280,23 +408,29 @@ class AllocSpecs(BaseModel):
     Specifications for configuring an Allocation Function.
     """
 
-    alloc_f: object = give_sim_work_first
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, populate_by_name=True, extra="forbid", validate_assignment=True
+    )
+
+    alloc_f: object = only_persistent_gens
     """
     Python function matching the ``alloc_f`` interface. Decides when simulator and generator functions
     should be called, and with what resources and parameters.
+
+    .. note::
+        For libEnsemble v2.0, the default allocation function is now ``only_persistent_gens``, instead
+        of ``give_sim_work_first``.
     """
 
-    user: dict | None = {"num_active_gens": 1}
+    user: dict | None = {}
     """
     A user-data dictionary to place bounds, constants, settings, or other parameters
     for customizing the allocation function.
-    """
 
-    outputs: list[tuple] = Field([], alias="out")
-    """
-    list of 2- or 3-tuples corresponding to NumPy dtypes. e.g. ``("dim", int, (3,))``, or ``("path", str)``.
-    Allocation functions that modify libEnsemble's History array with additional fields should list those
-    fields here. Also used to construct libEnsemble's history array.
+    .. note::
+        As of libEnsemble v2.0, options related to the default allocation function
+        (e.g., ``async_return``, ``num_active_gens``) have been moved to
+        :class:`GenSpecs<libensemble.specs.GenSpecs>`.
     """
     # end_alloc_tag
 
@@ -305,6 +439,10 @@ class ExitCriteria(BaseModel):
     """
     Specifications for configuring when libEnsemble should stop a given run.
     """
+
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, populate_by_name=True, extra="forbid", validate_assignment=True
+    )
 
     sim_max: int | None = None
     """Stop when this many new points have been evaluated by simulation functions."""
@@ -324,19 +462,43 @@ class LibeSpecs(BaseModel):
     Specifications for configuring libEnsemble's runtime behavior.
     """
 
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, populate_by_name=True, extra="forbid", validate_assignment=True
+    )
+
     comms: str | None = "mpi"
     """
-    Manager/Worker communications mode. ``'mpi'``, ``'local'``, ``'threads'``, or ``'tcp'``
+    Manager/Worker communications mode. ``'mpi'``, ``'local'``, or ``'threads'``.
     If ``nworkers`` is specified, then ``local`` comms will be used unless a parallel MPI
     environment is detected.
     """
 
     nworkers: int | None = 0
-    """ Number of worker processes in ``"local"``, ``"threads"``, or ``"tcp"``."""
+    """Number of workers in ``"local"`` or ``"threads"`` mode. In :ref:`gc_only_mode`,
+    this limits outstanding remote tasks instead.
+    """
 
-    gen_on_manager: bool | None = False
-    """ Instructs Manager process to run generator functions.
-    This generator function can access/modify user objects by reference.
+    gen_on_worker: bool = False
+    """ Instructs libEnsemble to run generator functions on a worker rank.
+    By default, the generator runs on the manager process as a thread (Worker 0).
+    """
+
+    service_mode: bool = False
+    """
+    If True, the manager tolerates idle workers + an alloc returning no work
+    (instead of asserting). Used when libEnsemble is driven by an external
+    producer (e.g. a queue-backed Generator fed by an MCP server) and may
+    legitimately have nothing to dispatch for periods of time. The manager
+    sleeps briefly between checks instead of panicking. Termination is the
+    caller's responsibility (e.g. via ``exit_criteria`` or external stop).
+    """
+
+    service_mode_idle_timeout: float | None = None
+    """
+    In ``service_mode``, exit after this many seconds with no active workers
+    and no work dispatched. ``None`` (default) means run forever waiting for
+    new submissions. Useful so an MCP server doesn't leave libE running after
+    the agent goes silent.
     """
 
     mpi_comm: object | None = None
@@ -373,7 +535,10 @@ class LibeSpecs(BaseModel):
     """ Prefix for ``H`` filename."""
 
     worker_timeout: int | None = 1
-    """ On libEnsemble shutdown, number of seconds after which workers considered timed out, then terminated. """
+    """Worker shutdown timeout in seconds. In :ref:`gc_only_mode`, this controls how long
+    the manager waits for remote results during shutdown. ``None`` removes this
+    limit; ``wallclock_max`` still applies. Remote execution may continue after timeout.
+    """
 
     kill_canceled_sims: bool | None = False
     """
@@ -394,7 +559,7 @@ class LibeSpecs(BaseModel):
     ``False`` by default to protect results.
     """
 
-    workflow_dir_path: str | Path | None = "."
+    workflow_dir_path: str | Path = "."
     """
     Optional path to the workflow directory.
     """
@@ -460,11 +625,86 @@ class LibeSpecs(BaseModel):
     Forms the base of a generator directory.
     """
 
+    cache_long_sims: bool | None = False
+    """
+    Cache simulation results that exceed ``cache_min_runtime`` to disk. Subsequent runs with an
+    identical configuration (specs, callable code and state, VOCS, H0) will access this cache.
+
+    Upon the generator creating points already in the cache, those points will be skipped from
+    being sent for evaluation. Instead the corresponding cached results are retrieved and returned
+    to the generator.
+
+    The cache is saved in ``cache_dir``.  When ``cache_name`` is ``None``, the filename is
+    automatically derived from a SHA-256 hash of the full ensemble configuration.
+    """
+
+    cache_min_runtime: float = Field(1.0, ge=0, allow_inf_nan=False)
+    """Only add results whose elapsed time strictly exceeds this many seconds.
+    In Globus Compute mode, this includes queueing and result transfer time.
+    Changing this threshold does not invalidate existing cache entries.
+    """
+
+    cache_tolerances: dict[str, float] = Field(default_factory=dict)
+    """
+    Absolute tolerances for matching cached simulation inputs, keyed by field name.
+    Fields not listed here use exact numeric matching; relative tolerance is always zero.
+    """
+
+    @field_validator("cache_tolerances")
+    def check_cache_tolerances(cls, value):
+        if any(not np.isfinite(tol) or tol < 0 for tol in value.values()):
+            raise ValueError("cache_tolerances values must be finite and non-negative")
+        return value
+
+    cache_dir: str | Path | None = str(Path.home() / ".cache" / "libensemble")
+    """
+    The directory to store the cache file. Defaults to `~/.cache/libensemble`.
+    """
+
+    cache_name: str | None = None
+    """
+    The name of the cache file. Stored in cache_dir.
+    When ``None`` and ``cache_long_sims`` is ``True``, a name is automatically
+    derived from a SHA-256 hash of the full ensemble configuration.
+    """
+
     calc_dir_id_width: int | None = 4
     """
     The width of the numerical ID component of a calculation directory name. Leading
     zeros are padded to the sim/gen ID.
     """
+
+    @field_validator("comms")
+    def check_valid_comms_type(cls, value):
+        return check_valid_comms_type(cls, value)
+
+    @field_validator("platform_specs")
+    def set_platform_specs_to_class(cls, value):
+        return set_platform_specs_to_class(cls, value)
+
+    @field_validator("sim_input_dir", "gen_input_dir")
+    def check_input_dir_exists(cls, value):
+        return check_input_dir_exists(cls, value)
+
+    @field_validator("sim_dir_copy_files", "sim_dir_symlink_files", "gen_dir_copy_files", "gen_dir_symlink_files")
+    def check_inputs_exist(cls, value):
+        return check_inputs_exist(cls, value)
+
+    @model_validator(mode="before")
+    def set_default_comms(cls, values):
+        return set_default_comms(cls, values)
+
+    @model_validator(mode="after")
+    def enable_save_H_when_every_K(self):
+        return enable_save_H_when_every_K(self)
+
+    @model_validator(mode="after")
+    def set_workflow_dir(self):
+        return set_workflow_dir(self)
+
+    @model_validator(mode="after")
+    def set_calc_dirs_on_input_dir(self):
+        return set_calc_dirs_on_input_dir(self)
 
     platform: str | None = ""
     """Name of a known platform defined in the platforms module.
@@ -536,34 +776,6 @@ class LibeSpecs(BaseModel):
     live_data: object | None = None
     """ Add a live data capture object (e.g., for plotting). """
 
-    workers: list[str] | None = []
-    """ TCP Only: A list of worker hostnames. """
-
-    ip: str | None = None
-    """ TCP Only: IP address for Manager's system. """
-
-    port: int | None = 0
-    """ TCP Only: Port number for Manager's system. """
-
-    authkey: str | None = f"libE_auth_{random.randrange(99999)}"
-    """ TCP Only: Authkey for Manager's system."""
-
-    workerID: int | None = None
-    """ TCP Only: Worker ID number assigned to the new process. """
-
-    worker_cmd: list[str] | None = []
-    """
-    TCP Only: Split string corresponding to worker/client Python process invocation. Contains
-    a local Python path, calling script, and manager/server format-fields for ``manager_ip``,
-    ``manager_port``, ``authkey``, and ``workerID``. ``nworkers`` is specified normally.
-    """
-
-    use_persis_return_gen: bool | None = False
-    """ Adds persistent generator output fields to the History array on return. """
-
-    use_persis_return_sim: bool | None = False
-    """ Adds persistent simulator output fields to the History array on return. """
-
     final_gen_send: bool | None = False
     """
     Send final simulation results to persistent generators before shutdown.
@@ -579,8 +791,33 @@ class LibeSpecs(BaseModel):
     num_resource_sets: int | None = 0
     """
     Total number of resource sets. Resources will be divided into this number.
-    If not set, resources will be divided evenly (excluding zero_resource_workers).
+    If not set, resources will be divided evenly by the number of workers, or,
+    if ``gpu_sharing_factor > 1``, into one resource set per GPU share.
     """
+
+    gpu_sharing_factor: int = 1
+    """
+    Number of tasks that may share each GPU. For example, ``2`` lets two tasks
+    requesting ``num_gpus=0.5`` run on the same GPU at the same time, and ``4``
+    allows requests in steps of a quarter GPU. The default of ``1`` gives each
+    task exclusive use of its GPUs.
+
+    Tasks should request GPUs via a ``num_gpus`` field in ``gen_specs["out"]``
+    (or ``gen_num_gpus``). Requests are rounded up to the nearest share. Any part
+    of a request smaller than a whole GPU is placed on a single GPU.
+
+    Tasks sharing a GPU are not isolated from each other: they share its memory
+    and compute. Use a factor that suits the memory needs of your tasks.
+
+    If ``num_resource_sets`` is not set, it defaults to one resource set per
+    GPU share (``nodes * gpus_per_node * gpu_sharing_factor``).
+    """
+
+    @field_validator("gpu_sharing_factor")
+    def check_gpu_sharing_factor(cls, value):
+        if value < 1:
+            raise ValueError("gpu_sharing_factor must be at least 1")
+        return value
 
     gen_num_procs: int | None = 0
     """
@@ -589,11 +826,13 @@ class LibeSpecs(BaseModel):
     allocated this many processors for applications launched via the MPIExecutor.
     """
 
-    gen_num_gpus: int | None = 0
+    gen_num_gpus: int | float | None = 0
     """
     The default number of GPUs required by generators. Unless overridden by
     the equivalent `persis_info` settings, generators will be allocated this
     many GPUs.
+    Fractional values (e.g., ``0.5``) share a GPU when ``gpu_sharing_factor > 1``,
+    and are otherwise rounded up to whole GPUs.
     """
 
     gpus_per_group: int | None = None
@@ -625,13 +864,6 @@ class LibeSpecs(BaseModel):
     libEnsemble processes (manager and workers) are running.
     """
 
-    zero_resource_workers: list[int] | None = []
-    """
-    list of workers that require no resources. For when a fixed mapping of workers
-    to resources is required. Otherwise, use ``num_resource_sets``.
-    For use with supported allocation functions.
-    """
-
     gen_workers: list[int] | None = []
     """
     list of workers that should only run generators. All other workers will only
@@ -651,6 +883,10 @@ class LibeSpecs(BaseModel):
 
 class _EnsembleSpecs(BaseModel):
     """An all-encompassing model for a libEnsemble workflow."""
+
+    model_config = ConfigDict(
+        arbitrary_types_allowed=True, populate_by_name=True, extra="forbid", validate_assignment=True
+    )
 
     H0: object | None = None  # np.ndarray - avoids sphinx issue
     """ A previous or preformatted libEnsemble History array to prepend. """
@@ -673,96 +909,14 @@ class _EnsembleSpecs(BaseModel):
     alloc_specs: AllocSpecs | None = AllocSpecs()
     """ Specifications for the allocation function. """
 
+    @model_validator(mode="after")
+    def check_exit_criteria(self):
+        return check_exit_criteria(self)
 
-def input_fields(fields: list[str]):
-    """Decorates a user-function with a list of field names to pass in on initialization.
+    @model_validator(mode="after")
+    def check_H0(self):
+        return check_H0(self)
 
-    Decorated functions don't need those fields specified in ``SimSpecs.inputs`` or ``GenSpecs.inputs``.
-
-    .. code-block:: python
-
-        from libensemble.specs import input_fields, output_data
-
-
-        @input_fields(["x"])
-        @output_data([("f", float)])
-        def norm_eval(x, persis_info, sim_specs):
-            H_o = np.zeros(1, dtype=sim_specs["out"])
-            H_o["f"] = np.linalg.norm(x)
-            return H_o, persis_info
-    """
-
-    def decorator(func):
-        setattr(func, "inputs", fields)
-        if not func.__doc__:
-            func.__doc__ = ""
-        func.__doc__ = f"\n    **Input Fields:** ``{func.inputs}``\n" + func.__doc__
-        return func
-
-    return decorator
-
-
-def persistent_input_fields(fields: list[str]):
-    """Decorates a *persistent* user-function with a list of field names to send in throughout runtime.
-
-    Decorated functions don't need those fields specified in ``SimSpecs.persis_in`` or ``GenSpecs.persis_in``.
-
-    .. code-block:: python
-
-        from libensemble.specs import persistent_input_fields, output_data
-
-
-        @persistent_input_fields(["f"])
-        @output_data(["x", float])
-        def persistent_uniform(_, persis_info, gen_specs, libE_info):
-
-            b, n, lb, ub = _get_user_params(gen_specs["user"])
-            ps = PersistentSupport(libE_info, EVAL_GEN_TAG)
-
-            tag = None
-            while tag not in [STOP_TAG, PERSIS_STOP]:
-                H_o = np.zeros(b, dtype=gen_specs["out"])
-                H_o["x"] = persis_info["rand_stream"].uniform(lb, ub, (b, n))
-                tag, Work, calc_in = ps.send_recv(H_o)
-                if hasattr(calc_in, "__len__"):
-                    b = len(calc_in)
-
-            return H_o, persis_info, FINISHED_PERSISTENT_GEN_TAG
-    """
-
-    def decorator(func):
-        setattr(func, "persis_in", fields)
-        if not func.__doc__:
-            func.__doc__ = ""
-        func.__doc__ = f"\n    **Persistent Input Fields:** ``{func.persis_in}``\n" + func.__doc__
-        return func
-
-    return decorator
-
-
-def output_data(fields: list[tuple]):
-    """Decorates a user-function with a list of tuples corresponding to NumPy dtypes for the function's output data.
-
-    Decorated functions don't need those fields specified in ``SimSpecs.outputs`` or ``GenSpecs.outputs``.
-
-    .. code-block:: python
-
-        from libensemble.specs import input_fields, output_data
-
-
-        @input_fields(["x"])
-        @output_data([("f", float)])
-        def norm_eval(x, persis_info, sim_specs):
-            H_o = np.zeros(1, dtype=sim_specs["out"])
-            H_o["f"] = np.linalg.norm(x)
-            return H_o, persis_info
-    """
-
-    def decorator(func):
-        setattr(func, "outputs", fields)
-        if not func.__doc__:
-            func.__doc__ = ""
-        func.__doc__ = f"\n    **Output Datatypes:** ``{func.outputs}``\n" + func.__doc__
-        return func
-
-    return decorator
+    @model_validator(mode="after")
+    def check_provided_ufuncs(self):
+        return check_provided_ufuncs(self)

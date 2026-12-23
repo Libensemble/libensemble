@@ -5,7 +5,7 @@ function.
 Execute via one of the following commands (e.g. 3 workers):
    mpiexec -np 4 python test_persistent_uniform_sampling_cancel.py
    python test_persistent_uniform_sampling_cancel.py --nworkers 3
-   python test_persistent_uniform_sampling_cancel.py --nworkers 3 --comms tcp
+   python test_persistent_uniform_sampling_cancel.py --nworkers 3 --comms threads
 
 When running with the above commands, the number of concurrent evaluations of
 the objective function will be 2, as one of the three workers will be the
@@ -14,19 +14,18 @@ persistent generator.
 
 # Do not change these lines - they are parsed by run-tests.sh
 # TESTSUITE_COMMS: mpi local
-# TESTSUITE_NPROCS: 3 4
+# TESTSUITE_NPROCS: 4
 
 import sys
 
 import numpy as np
 
-from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
 from libensemble.gen_funcs.persistent_sampling import persistent_uniform_with_cancellations as gen_f
 
 # Import libEnsemble items for this test
 from libensemble.libE import libE
 from libensemble.sim_funcs.rosenbrock import rosenbrock_eval as sim_f
-from libensemble.tools import add_unique_random_streams, parse_args, save_libE_output
+from libensemble.tools import parse_args, save_libE_output
 
 # Main block is necessary only when using local comms with spawn start method (default on macOS and Windows).
 if __name__ == "__main__":
@@ -47,24 +46,18 @@ if __name__ == "__main__":
         "gen_f": gen_f,
         "persis_in": ["x", "f", "grad", "sim_id"],
         "out": [("x", float, (n,))],
+        "initial_batch_size": 100,
+        "async_return": True,
         "user": {
-            "initial_batch_size": 100,
             "lb": np.array([-3, -2]),
             "ub": np.array([3, 2]),
         },
     }
 
-    alloc_specs = {
-        "alloc_f": alloc_f,
-        "user": {"async_return": True},
-    }
-
     exit_criteria = {"gen_max": 150, "wallclock_max": 300}
 
-    persis_info = add_unique_random_streams({}, nworkers + 1)
-
     # Perform the run
-    H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, persis_info, alloc_specs, libE_specs)
+    H, persis_info, flag = libE(sim_specs, gen_specs, exit_criteria, libE_specs=libE_specs)
 
     if is_manager:
         # For reproducible test, only tests if cancel requested on points - not whether got evaluated

@@ -35,6 +35,7 @@ from the simple forces example are highlighted:
     # Optional - to print GPU settings
     from libensemble.tools.test_support import check_gpu_setting
 
+
     def run_forces(H, persis_info, sim_specs, libE_info):
         """Launches the forces MPI app and auto-assigns ranks and GPU resources.
 
@@ -153,6 +154,7 @@ and use this information however you want.
             output = np.zeros(1, dtype=sim_specs["out"])
             output["energy"][0] = final_energy
 
+
         return output
 
     The above code will assign a GPU to each worker on CUDA-capable systems,
@@ -174,9 +176,9 @@ and use this information however you want.
     slots (partitions on the node).
 
     .. note::
-        **slots** refers to the ``resource sets`` enumerated on a node (starting with
-        zero). If a resource set has more than one node, then each node is considered to
-        have slot zero. [:ref:`diagram<rsets-diagram>`]
+        **slots** are the partitions of a node assigned to this worker, numbered
+        from zero. If a worker is assigned whole nodes, it has slot zero on each.
+        [:ref:`more details<legacy-resource-sets>`]
 
     Note that if you are on a system that automatically assigns free GPUs on the node,
     then setting ``CUDA_VISIBLE_DEVICES`` is not necessary unless you want to ensure
@@ -214,7 +216,6 @@ For example::
 
     python run_libe_forces.py --nworkers 9
 
-See :ref:`zero-resource workers<zero_resource_workers>` for more ways to express this.
 
 Changing the number of GPUs per worker
 --------------------------------------
@@ -307,6 +308,6 @@ where ``SLURM_EXACT`` is set to help prevent resource conflicts on each node.
 .. _forces_gpu: https://github.com/Libensemble/libensemble/blob/develop/libensemble/tests/scaling_tests/forces/forces_gpu
 .. _forces_gpu_var_resources: https://github.com/Libensemble/libensemble/blob/develop/libensemble/tests/scaling_tests/forces/forces_gpu_var_resources/run_libe_forces.py
 .. _forces_multi_app: https://github.com/Libensemble/libensemble/blob/develop/libensemble/tests/scaling_tests/forces/forces_multi_app/run_libe_forces.py
-.. _Frontier: https://youtu.be/H2fmbZ6DnVc
+.. _Frontier: https://www.youtube.com/watch?v=H2fmbZ6DnVc&feature=youtu.be
 .. _Perlmutter: https://www.youtube.com/watch?v=Av8ctYph7-Y
-.. _Polaris: https://youtu.be/Ff0dYYLQzoU
+.. _Polaris: https://www.youtube.com/watch?v=Ff0dYYLQzoU&feature=youtu.be

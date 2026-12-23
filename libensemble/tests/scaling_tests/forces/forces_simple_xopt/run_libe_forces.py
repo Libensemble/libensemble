@@ -4,15 +4,16 @@ import sys
 
 import numpy as np
 from forces_simf import run_forces  # Classic libEnsemble sim_f.
-# from forces_simf import run_forces_dict  # gest-api/xopt style simulator.
-
 from gest_api.vocs import VOCS
 from xopt.generators.random import RandomGenerator
 
 from libensemble import Ensemble
 from libensemble.alloc_funcs.start_only_persistent import only_persistent_gens as alloc_f
 from libensemble.executors import MPIExecutor
-from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
+from libensemble.specs import AllocSpecs, GenSpecs, LibeSpecs, SimSpecs
+
+# from forces_simf import run_forces_dict  # gest-api/xopt style simulator.
+
 
 if __name__ == "__main__":
     # Initialize MPI Executor
@@ -31,7 +32,6 @@ if __name__ == "__main__":
 
     # Persistent gen does not need resources
     ensemble.libE_specs = LibeSpecs(
-        gen_on_manager=True,
         sim_dirs_make=True,
     )
 
@@ -64,11 +64,8 @@ if __name__ == "__main__":
         },
     )
 
-    # Instruct libEnsemble to exit after this many simulations
-    ensemble.exit_criteria = ExitCriteria(sim_max=8)
-
-    # Run ensemble
-    ensemble.run()
+    # Run ensemble; exit after this many simulations
+    ensemble.run(sim_max=8)
 
     if ensemble.is_manager:
         # Note, this will change if changing sim_max, nworkers, lb, ub, etc.
