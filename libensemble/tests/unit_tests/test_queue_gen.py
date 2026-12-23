@@ -1,3 +1,4 @@
+import threading
 import time
 from queue import Queue
 from unittest.mock import MagicMock
@@ -51,6 +52,50 @@ def test_queue_service_rejects_gen_on_worker():
     libE_specs = LibeSpecs(nworkers=2, gen_on_worker=True)
     with pytest.raises(AssertionError, match="gen_on_worker"):
         QueueService(vocs, sim_specs={}, libE_specs=libE_specs, exit_criteria={"sim_max": 1})
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_queue_service_passes_criteria_to_run(monkeypatch, as_dict):
+    from libensemble.specs import ExitCriteria, LibeSpecs
+
+    criteria = {"sim_max": 4, "gen_max": 6, "wallclock_max": 1.5, "stop_val": ("y", -1.0)}
+    exit_criteria = criteria if as_dict else ExitCriteria(**criteria)
+    sim_specs = {}
+    libE_specs = LibeSpecs(nworkers=1)
+    mock_ensemble = MagicMock()
+    ensemble_constructor = MagicMock(return_value=mock_ensemble)
+    monkeypatch.setattr("libensemble.Ensemble", ensemble_constructor)
+
+    service = QueueService(VOCS(variables={"x": [-1, 1]}), sim_specs, libE_specs, exit_criteria)
+    kwargs = ensemble_constructor.call_args.kwargs
+    assert ensemble_constructor.call_args.args == ()
+    assert set(kwargs) == {"sim_specs", "gen_specs", "libE_specs"}
+    assert kwargs["sim_specs"] is sim_specs
+    assert kwargs["libE_specs"] is libE_specs
+    assert kwargs["gen_specs"].generator is service._gen
+
+    run_thread_ids = []
+    mock_ensemble.run.side_effect = lambda **kwargs: run_thread_ids.append(threading.get_ident())
+    service.start()
+    service.join(timeout=5)
+    assert not service.is_alive()
+    mock_ensemble.run.assert_called_once_with(**criteria)
+    assert run_thread_ids and run_thread_ids[0] != threading.get_ident()
+
+
+@pytest.mark.parametrize("as_dict", [False, True])
+def test_queue_service_omits_unset_criteria(monkeypatch, as_dict):
+    from libensemble.specs import ExitCriteria, LibeSpecs
+
+    criteria = {"sim_max": 1, "wallclock_max": None}
+    exit_criteria = criteria if as_dict else ExitCriteria(**criteria)
+    mock_ensemble = MagicMock()
+    monkeypatch.setattr("libensemble.Ensemble", MagicMock(return_value=mock_ensemble))
+    service = QueueService(VOCS(variables={"x": [-1, 1]}), {}, LibeSpecs(nworkers=1), exit_criteria)
+    service.start()
+    service.join(timeout=5)
+    assert not service.is_alive()
+    mock_ensemble.run.assert_called_once_with(sim_max=1)
 
 
 def test_suggest_returns_empty_after_shutdown_seen():

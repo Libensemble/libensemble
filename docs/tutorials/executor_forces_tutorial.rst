@@ -89,8 +89,8 @@ expect, and also to parameterize user functions:
     :end-at: gen_specs_end_tag
     :lineno-start: 35
 
-Next, we set :ref:`exit_criteria<datastruct-exit-criteria>` to
-exit after running eight simulations, and finally we :doc:`run<../libe_module>` the ensemble.
+Next, we pass a :ref:`stopping criterion<datastruct-exit-criteria>` to
+:doc:`run<../libe_module>` the ensemble and exit after eight simulations.
 
 .. literalinclude:: ../../libensemble/tests/functionality_tests/test_executor_forces_tutorial.py
     :language: python

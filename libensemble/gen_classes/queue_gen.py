@@ -155,7 +155,7 @@ class QueueService:
         poll_timeout: float = 1.0,
     ):
         from libensemble import Ensemble
-        from libensemble.specs import GenSpecs
+        from libensemble.specs import ExitCriteria, GenSpecs
 
         # QueueGenerator shares plain queue.Queue objects directly with the
         # external producer's process - it must run on the manager (the
@@ -185,12 +185,13 @@ class QueueService:
             persis_in=persis_in or [],
             batch_size=batch_size,
         )
-        self._ensemble = Ensemble(sim_specs, gen_specs, exit_criteria, libE_specs)
+        self._run_kwargs = ExitCriteria.model_validate(exit_criteria).model_dump(exclude_none=True)
+        self._ensemble = Ensemble(sim_specs=sim_specs, gen_specs=gen_specs, libE_specs=libE_specs)
         self._thread: Optional[threading.Thread] = None
 
     def start(self) -> None:
         """Spawn the libE thread."""
-        self._thread = threading.Thread(target=self._ensemble.run, daemon=True)
+        self._thread = threading.Thread(target=self._ensemble.run, kwargs=self._run_kwargs, daemon=True)
         self._thread.start()
 
     def submit(self, item: dict) -> None:

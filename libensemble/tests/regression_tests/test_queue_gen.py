@@ -43,23 +43,23 @@ def main():
     service.start()
     print(f"libE thread started ({NWORKERS} workers)")
 
-    # Submit work (1, 2, 3....), then  signal shutdown.
-    for i in range(N_SUBMITS):
-        service.submit({"x": float(i)})
-    service.shutdown()
-    print(f"submitted {N_SUBMITS} items + shutdown sentinel")
+    # Submit work without a shutdown sentinel: sim_max must stop the service.
+    try:
+        for i in range(N_SUBMITS):
+            service.submit({"x": float(i)})
+        print(f"submitted {N_SUBMITS} items")
 
-    # Block-drain until all results collected (or timeout)
-    results = service.collect_results(N_SUBMITS, timeout=60)
-    print(f"\ncollected {len(results)}/{N_SUBMITS}")
-
-    # Verify y == 2*x
-    ok = all(math.isclose(r["y"], 2 * r["x"]) for r in results)
-    print("PASS" if ok else "FAIL")
-
-    # Wait for libE to wind down
-    service.join(timeout=10)
-    print("done")
+        results = service.collect_results(N_SUBMITS, timeout=60)
+        print(f"\ncollected {len(results)}/{N_SUBMITS}")
+        service.join(timeout=10)
+        assert not service.is_alive(), "libE did not stop at sim_max"
+        assert len(results) == N_SUBMITS
+        assert all(math.isclose(r["y"], 2 * r["x"]) for r in results)
+        print("PASS")
+    finally:
+        if service.is_alive():
+            service.shutdown()
+            service.join(timeout=10)
 
 
 if __name__ == "__main__":

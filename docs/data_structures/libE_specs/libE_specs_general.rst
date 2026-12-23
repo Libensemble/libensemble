@@ -45,7 +45,8 @@ General
     producer (e.g. a queue-backed Generator fed by an MCP server) and may
     legitimately have nothing to dispatch for periods of time. The manager
     sleeps briefly between checks instead of panicking. Termination is the
-    caller's responsibility (e.g. via ``exit_criteria`` or external stop).
+    caller's responsibility (e.g. via stopping criteria passed to ``Ensemble.run()``
+    or ``libE``, or an external stop).
 
 **service_mode_idle_timeout** [float]:
     In ``service_mode``, exit after this many seconds with no active workers

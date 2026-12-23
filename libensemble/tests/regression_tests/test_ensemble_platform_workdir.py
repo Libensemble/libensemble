@@ -22,8 +22,6 @@ if __name__ == "__main__":
     six_hump_camel_app = six_hump_camel.__file__
     n = 2
 
-    exit_criteria = {"sim_max": 20}
-
     # Ensure LIBE_PLATFORM environment variable is not set.
     if "LIBE_PLATFORM" in os.environ:
         del os.environ["LIBE_PLATFORM"]
@@ -34,7 +32,6 @@ if __name__ == "__main__":
     ensemble = Ensemble(
         parse_args=True,
         executor=exctr,
-        exit_criteria=exit_criteria,
     )
 
     platform_specs = PerlmutterGPU()
@@ -66,7 +63,7 @@ if __name__ == "__main__":
         "user": {"dry_run": True},
     }
 
-    ensemble.run()
+    ensemble.run(sim_max=20)
 
     if ensemble.is_manager:
         matching_dirs = glob.glob("workflow_*")

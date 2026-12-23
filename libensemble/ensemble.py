@@ -1,9 +1,7 @@
 import logging
-import warnings
 
 import numpy.typing as npt
 
-from libensemble._deprecation import LibEnsembleDeprecationWarning
 from libensemble.executors import Executor
 from libensemble.libE import libE
 from libensemble.specs import AllocSpecs, ExitCriteria, GenSpecs, LibeSpecs, SimSpecs
@@ -21,18 +19,10 @@ NOTFOUND_ERR_MSG = "\n" + 10 * "*" + NOTFOUND_ERR_MSG + 10 * "*" + "\n"
 OVERWRITE_COMMS_WARN = "Cannot reset 'comms' if 'ensemble.libE_specs.comms' is already set."
 CHANGED_COMMS_WARN = "New 'comms' method detected following initialization of Ensemble. Exiting."
 
-EXIT_CRITERIA_DEPRECATION = (
-    "ExitCriteria as a standalone parameter is deprecated as of libEnsemble 2.0 "
-    "and will be removed in 2.1. Pass exit criteria directly to run() instead: "
-    "ensemble.run(sim_max=100) or ensemble.run(sim_max=100, wallclock_max=3600). "
-    "See https://libensemble.readthedocs.io/... for migration guidance."
-)
-
 CORRESPONDING_CLASSES = {
     "sim_specs": SimSpecs,
     "gen_specs": GenSpecs,
     "alloc_specs": AllocSpecs,
-    "exit_criteria": ExitCriteria,
     "libE_specs": LibeSpecs,
 }
 
@@ -128,10 +118,6 @@ class Ensemble:
 
         Specifications for the generator.
 
-    exit_criteria: ExitCriteria
-
-        Tell libEnsemble when to stop a run.
-
     libE_specs: LibeSpecs, Optional
 
         Specifications for libEnsemble.
@@ -166,7 +152,7 @@ class Ensemble:
         self,
         sim_specs: SimSpecs = SimSpecs(),
         gen_specs: GenSpecs = GenSpecs(),
-        exit_criteria: ExitCriteria | None = None,
+        *,
         libE_specs: LibeSpecs = LibeSpecs(),
         alloc_specs: AllocSpecs = AllocSpecs(),
         persis_info: dict = {},
@@ -176,11 +162,6 @@ class Ensemble:
     ):
         self.sim_specs = sim_specs
         self.gen_specs = gen_specs
-        self._exit_criteria = ExitCriteria()
-        if exit_criteria is not None:
-            if isinstance(exit_criteria, ExitCriteria):
-                warnings.warn(EXIT_CRITERIA_DEPRECATION, LibEnsembleDeprecationWarning, stacklevel=2)
-            self._exit_criteria = exit_criteria
         self._libE_specs: LibeSpecs = libE_specs
         self.alloc_specs = alloc_specs
         self.persis_info = persis_info
@@ -236,11 +217,12 @@ class Ensemble:
         Performs a pre-flight check on the ensemble configuration, covering:
 
         - A simulation callable (``sim_f`` or ``simulator``) is set on ``sim_specs``.
-        - At least one exit condition is configured on ``exit_criteria``.
         - Workers are available (``nworkers > 0`` for local/threads comms,
           or MPI comms is set, which infers workers from the MPI communicator).
         - If both ``gen_specs`` and ``sim_specs`` use the classic field-name interface,
           the generator output field names are a superset of the simulator input field names.
+
+        Stopping criteria are supplied to ``run()`` and are not checked here.
 
         Returns
         -------
@@ -266,18 +248,6 @@ class Ensemble:
         if not sim_callable:
             issues.append(
                 "sim_specs is missing a callable: set 'sim_f' (a function) or 'simulator' (a gest-api object)."
-            )
-
-        # --- exit_criteria: at least one stop condition must be set ---
-        ec = self.exit_criteria
-        if ec is None or not any(
-            getattr(ec, field, None) is not None for field in ("sim_max", "gen_max", "wallclock_max", "stop_val")
-        ):
-            issues.append(
-                "exit_criteria has no stop condition: set at least one of "
-                "'sim_max', 'gen_max', 'wallclock_max', or 'stop_val' "
-                "either on an ExitCriteria object or directly via "
-                "ensemble.run(sim_max=..., gen_max=..., ...)."
             )
 
         # --- workers: must be determinable ---
@@ -331,14 +301,12 @@ class Ensemble:
         self._libE_specs.__dict__.update(**new_specs)
 
     @property
-    def exit_criteria(self) -> ExitCriteria:
-        return self._exit_criteria
+    def exit_criteria(self):
+        raise AttributeError("Ensemble.exit_criteria has been removed; pass stopping criteria to run() instead")
 
     @exit_criteria.setter
-    def exit_criteria(self, value: ExitCriteria | None):
-        if isinstance(value, ExitCriteria):
-            warnings.warn(EXIT_CRITERIA_DEPRECATION, LibEnsembleDeprecationWarning, stacklevel=2)
-        self._exit_criteria = value or ExitCriteria()
+    def exit_criteria(self, value):
+        raise AttributeError("Ensemble.exit_criteria has been removed; pass stopping criteria to run() instead")
 
     def reset(self) -> None:
         """Reset the ensemble state to allow a fresh, independent run.
@@ -370,20 +338,20 @@ class Ensemble:
         """
         Initializes libEnsemble.
 
+        Stopping criteria apply only to this call; specify them again on subsequent
+        calls. Without criteria, termination relies on another mechanism such as
+        generator exhaustion or an external stop.
+
         Parameters
         ----------
         sim_max: int, Optional
             Maximum number of new simulation evaluations for this run.
-            Overrides ``exit_criteria.sim_max`` for this call only.
         gen_max: int, Optional
-            Maximum number of new generator calls for this run.
-            Overrides ``exit_criteria.gen_max`` for this call only.
+            Maximum number of new points generated for this run.
         wallclock_max: float, Optional
             Wallclock timeout in seconds for this run.
-            Overrides ``exit_criteria.wallclock_max`` for this call only.
         stop_val: tuple[str, float], Optional
             Stop criterion ``(field, value)`` for this run.
-            Overrides ``exit_criteria.stop_val`` for this call only.
 
         .. dropdown:: MPI/comms Notes
 
@@ -445,21 +413,7 @@ class Ensemble:
 
         assert self._libE_specs is not None
 
-        # Merge kwargs into effective exit criteria for this run
-        run_kwargs = {
-            k: v
-            for k, v in {
-                "sim_max": sim_max,
-                "gen_max": gen_max,
-                "wallclock_max": wallclock_max,
-                "stop_val": stop_val,
-            }.items()
-            if v is not None
-        }
-        if run_kwargs:
-            effective_exit = self._exit_criteria.model_copy(update=run_kwargs)
-        else:
-            effective_exit = self._exit_criteria
+        effective_exit = ExitCriteria(sim_max=sim_max, gen_max=gen_max, wallclock_max=wallclock_max, stop_val=stop_val)
 
         # Only activate final_gen_send/reuse_output_dir for substep (multi-call) runs,
         # i.e. when a prior run() call has already occurred. A single-call run never

@@ -250,26 +250,19 @@ def test_ready_missing_sim_callable():
         libE_specs=LibeSpecs(comms="local", nworkers=4),
         sim_specs=SimSpecs(),  # no sim_f or simulator
     )
-    e._exit_criteria.sim_max = 10  # set directly to avoid deprecation warning
     ok, issues = e.ready()
     assert not ok, "Should not be ready without a sim callable"
     assert any("sim_f" in msg for msg in issues), f"Expected sim_f mention in issues: {issues}"
 
 
-def test_ready_missing_exit_criteria():
-    """ready() should flag an exit_criteria with no stop condition."""
+def test_ready_does_not_check_stopping_criteria():
+    """Stopping criteria are supplied to run(), not checked by ready()."""
     from libensemble.ensemble import Ensemble
     from libensemble.sim_funcs.simple_sim import norm_eval
     from libensemble.specs import LibeSpecs, SimSpecs
 
-    e = Ensemble(
-        libE_specs=LibeSpecs(comms="local", nworkers=4),
-        sim_specs=SimSpecs(sim_f=norm_eval),
-        # no exit criteria set — _exit_criteria defaults to ExitCriteria() with nothing set
-    )
-    ok, issues = e.ready()
-    assert not ok, "Should not be ready with no exit condition"
-    assert any("exit_criteria" in msg for msg in issues), f"Expected exit_criteria mention in issues: {issues}"
+    e = Ensemble(libE_specs=LibeSpecs(comms="local", nworkers=4), sim_specs=SimSpecs(sim_f=norm_eval))
+    assert e.ready() == (True, [])
 
 
 def test_ready_missing_nworkers_local():
@@ -283,7 +276,6 @@ def test_ready_missing_nworkers_local():
         libE_specs=LibeSpecs(comms="local", nworkers=1),
         sim_specs=SimSpecs(sim_f=norm_eval),
     )
-    e._exit_criteria.sim_max = 10  # set directly to avoid deprecation warning
     # Manually force comms=local and nworkers=0 on the internal specs object
     e._libE_specs.comms = "local"
     e._nworkers = 0
@@ -305,7 +297,6 @@ def test_ready_field_mismatch():
         sim_specs=SimSpecs(sim_f=norm_eval, inputs=["x", "z"]),
         gen_specs=GenSpecs(outputs=[("x", float, (1,))]),  # missing "z"
     )
-    e._exit_criteria.sim_max = 10  # set directly to avoid deprecation warning
     ok, issues = e.ready()
     assert not ok, "Should not be ready with mismatched gen/sim fields"
     assert any("z" in msg for msg in issues), f"Expected missing field 'z' in issues: {issues}"
@@ -322,7 +313,6 @@ def test_ready_happy_path():
         sim_specs=SimSpecs(sim_f=norm_eval, inputs=["x"], outputs=[("f", float)]),
         gen_specs=GenSpecs(outputs=[("x", float, (1,))]),
     )
-    e._exit_criteria.sim_max = 10  # set directly to avoid deprecation warning
     ok, issues = e.ready()
     assert ok, f"Should be ready but got issues: {issues}"
     assert issues == [], f"Issues should be empty but got: {issues}"
@@ -471,62 +461,45 @@ def test_run_chaining():
         assert ens.H0 is ens.H, "H0 should reference the latest H"
 
 
-def test_run_sim_max_merge():
-    """run() kwargs should merge with existing exit_criteria, not replace."""
-    from libensemble.alloc_funcs.give_sim_work_first import give_sim_work_first
-    from libensemble.ensemble import Ensemble
-    from libensemble.gen_funcs.sampling import latin_hypercube_sample
-    from libensemble.sim_funcs.simple_sim import norm_eval
-    from libensemble.specs import AllocSpecs, GenSpecs, LibeSpecs, SimSpecs
+def test_run_stopping_args_are_per_call(monkeypatch):
+    """run() forwards all stopping arguments without carrying them into later runs."""
+    import libensemble.ensemble as ensemble_module
+    from libensemble.specs import LibeSpecs
 
-    # Must have full sim/gen specs so run() actually works
-    ens = Ensemble(
-        libE_specs=LibeSpecs(comms="local", nworkers=4),
-        sim_specs=SimSpecs(sim_f=norm_eval, inputs=["x"], outputs=[("f", float)]),
-        gen_specs=GenSpecs(
-            gen_f=latin_hypercube_sample,
-            outputs=[("x", float, (1,))],
-            persis_in=["f"],
-            batch_size=5,
-            user={"lb": np.array([-3]), "ub": np.array([3])},
-        ),
-        alloc_specs=AllocSpecs(alloc_f=give_sim_work_first),
-    )
-    ens._exit_criteria.sim_max = 100  # set directly to avoid deprecation warning
-    ens.run(sim_max=10)
-    # stored exit_criteria should still have sim_max=100
-    assert ens.exit_criteria.sim_max == 100, f"Expected sim_max=100 but got {ens.exit_criteria.sim_max}"
+    criteria = []
+
+    def fake_libE(sim_specs, gen_specs, exit_criteria, **kwargs):
+        criteria.append(specs_dump(exit_criteria, by_alias=True, exclude_none=True))
+        return np.zeros(0), {}, 0
+
+    monkeypatch.setattr(ensemble_module, "libE", fake_libE)
+    ens = ensemble_module.Ensemble(libE_specs=LibeSpecs(comms="local", nworkers=1))
+    ens.run(sim_max=10, gen_max=20, wallclock_max=30, stop_val=("f", 0.5))
+    ens.run(sim_max=5)
+    ens.run()
+    assert criteria == [
+        {"sim_max": 10, "gen_max": 20, "wallclock_max": 30, "stop_val": ("f", 0.5)},
+        {"sim_max": 5},
+        {},
+    ]
 
 
-def test_exit_criteria_deprecation_init():
-    """Passing ExitCriteria to Ensemble() should emit a deprecation warning."""
-    import warnings
+def test_exit_criteria_removed():
+    import pytest
 
-    from libensemble._deprecation import LibEnsembleDeprecationWarning
-    from libensemble.ensemble import Ensemble
-    from libensemble.specs import ExitCriteria
-
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        Ensemble(exit_criteria=ExitCriteria(sim_max=10))
-    deprecations = [x for x in w if issubclass(x.category, LibEnsembleDeprecationWarning)]
-    assert len(deprecations) >= 1, "Expected at least one LibEnsembleDeprecationWarning"
-
-
-def test_exit_criteria_deprecation_setter():
-    """Setting ensemble.exit_criteria = ExitCriteria(...) should emit a deprecation warning."""
-    import warnings
-
-    from libensemble._deprecation import LibEnsembleDeprecationWarning
     from libensemble.ensemble import Ensemble
     from libensemble.specs import ExitCriteria, LibeSpecs
 
-    ens = Ensemble(libE_specs=LibeSpecs(comms="local", nworkers=4))
-    with warnings.catch_warnings(record=True) as w:
-        warnings.simplefilter("always")
-        ens.exit_criteria = ExitCriteria(sim_max=10)
-    deprecations = [x for x in w if issubclass(x.category, LibEnsembleDeprecationWarning)]
-    assert len(deprecations) >= 1, "Expected at least one LibEnsembleDeprecationWarning"
+    specs = LibeSpecs(comms="local", nworkers=1)
+    with pytest.raises(TypeError, match="exit_criteria"):
+        Ensemble(libE_specs=specs, exit_criteria=ExitCriteria(sim_max=1))
+    with pytest.raises(TypeError):
+        Ensemble(None, None, ExitCriteria(sim_max=1))
+    ens = Ensemble(libE_specs=specs)
+    with pytest.raises(AttributeError, match="removed"):
+        ens.exit_criteria = ExitCriteria(sim_max=1)
+    with pytest.raises(AttributeError, match="removed"):
+        _ = ens.exit_criteria
 
 
 def test_run_auto_settings():
@@ -596,7 +569,7 @@ if __name__ == "__main__":
     test_ensemble_prevent_comms_overwrite()
     test_local_comms_without_nworkers()
     test_ready_missing_sim_callable()
-    test_ready_missing_exit_criteria()
+    test_ready_does_not_check_stopping_criteria()
     test_ready_missing_nworkers_local()
     test_ready_field_mismatch()
     test_ready_happy_path()
@@ -608,8 +581,8 @@ if __name__ == "__main__":
     test_gen_specs_vocs_integer_domain_yields_float_array()
     test_run_sim_max_kwarg()
     test_run_chaining()
-    test_run_sim_max_merge()
-    test_exit_criteria_deprecation_init()
-    test_exit_criteria_deprecation_setter()
+    with __import__("pytest").MonkeyPatch.context() as monkeypatch:
+        test_run_stopping_args_are_per_call(monkeypatch)
+    test_exit_criteria_removed()
     test_run_auto_settings()
     test_h0_chaining_plain_run()

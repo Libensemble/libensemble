@@ -51,13 +51,13 @@ Now go to forces_gpu directory::
     cd ../forces_gpu
 
 To make use of all available GPUs, open **run_libe_forces.py** and adjust
-the ``exit_criteria`` to perform more simulations. The following will run two
-simulations for each worker:
+``sim_max`` to perform more simulations. For example, this runs two simulations
+per worker:
 
 .. code-block:: python
 
-    # Run ensemble; exit after this many simulations
-    ensemble.run(sim_max=nsim_workers * 2)
+    sim_max = ensemble.nworkers * 2
+    ensemble.run(sim_max=sim_max)
 
 Now grab an interactive session on two nodes (or use the batch script at
 ``../submission_scripts/submit_pbs_aurora.sh``)::
