@@ -11,13 +11,9 @@ Before running:
 5. Confirm the output directory will not overwrite valued data. Set
    `reuse_output_dir=True` only intentionally.
 
-`Ensemble.ready()` returns `(ready: bool, issues: list[str])`, not a Boolean. It validates
-configured state, including an already-known exit criterion, but it cannot inspect future
-arguments to `run(sim_max=...)`. Do not write `if ensemble.ready():`, and do not manipulate
-private exit-criteria attributes merely to call it. For ordinary generated scripts, rely
-on typed-spec validation plus explicit `run(...)` criteria; use `ready()` only when the
-workflow already stores a public, non-deprecated criterion supported by its installed
-version.
+`Ensemble.ready()` returns `(ready: bool, issues: list[str])`, not a Boolean. Unpack
+it before checking readiness. It checks the configured ensemble, not stopping criteria.
+Supply stopping criteria directly to each `run()` call, such as `run(sim_max=...)`.
 
 ## Execution
 

@@ -10,21 +10,8 @@ from libensemble.tools.parse_args import mpi_init
 from libensemble.tools.parse_args import parse_args as parse_args_f
 from libensemble.utils.misc import specs_dump
 
-ATTR_ERR_MSG = 'Unable to load "{}". Is the function or submodule correctly named?'
-ATTR_ERR_MSG = "\n" + 10 * "*" + ATTR_ERR_MSG + 10 * "*" + "\n"
-
-NOTFOUND_ERR_MSG = 'Unable to load "{}". Is the package installed or the relative path correct?'
-NOTFOUND_ERR_MSG = "\n" + 10 * "*" + NOTFOUND_ERR_MSG + 10 * "*" + "\n"
-
 OVERWRITE_COMMS_WARN = "Cannot reset 'comms' if 'ensemble.libE_specs.comms' is already set."
 CHANGED_COMMS_WARN = "New 'comms' method detected following initialization of Ensemble. Exiting."
-
-CORRESPONDING_CLASSES = {
-    "sim_specs": SimSpecs,
-    "gen_specs": GenSpecs,
-    "alloc_specs": AllocSpecs,
-    "libE_specs": LibeSpecs,
-}
 
 
 class Ensemble:
@@ -340,7 +327,8 @@ class Ensemble:
 
         Stopping criteria apply only to this call; specify them again on subsequent
         calls. Without criteria, termination relies on another mechanism such as
-        generator exhaustion or an external stop.
+        explicit generator completion or an external stop. An empty ``suggest()``
+        result alone does not necessarily end the run.
 
         Parameters
         ----------

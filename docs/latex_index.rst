@@ -13,6 +13,7 @@ Dummy
    programming_libE
    running_libE
    platforms/platforms_index
+   migrating_to_2
 
 Developer's Guide
 =================

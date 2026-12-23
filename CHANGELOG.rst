@@ -15,7 +15,7 @@ Release 2.0.0
 
 General Updates:
 
-* Add `AGENTS.md` to repository root.
+* Add ``AGENTS.md`` to repository root.
 * Add fractional GPU requests and sharing, with pack and spread placement policies.
 * Add a native ``FluxExecutor``, Flux support in ``MPIExecutor``, and Flux resource detection.
 * Add ``GlobusComputeExecutor`` and manager-side submission of simulations to Globus Compute endpoints.
@@ -60,6 +60,7 @@ Documentation:
 
 * Reorganize generator and simulator guides around standardized and legacy interfaces, and update resource management and allocator guidance.
 * Add Flux and Globus Compute guides and expand installation guidance for pip, uv, pixi, conda, and Spack.
+* Add a guide to porting workflows to libEnsemble 2.0.
 
 Testing:
 
@@ -70,6 +71,17 @@ Dependencies:
 
 * Require Python 3.13 or newer and NumPy 2.3 or newer.
 * Remove PyYAML and tomli from the core dependencies.
+
+:Note:
+
+* Tests were run on Linux and macOS with Python 3.13, 3.14, and 3.15.
+* This release also passed testing on Python 3.12 before the minimum supported version was raised to Python 3.13 to align with Scientific Python SPEC 0.
+* Heterogeneous tests were run on Polaris, Aurora, Swing, and Perlmutter.
+
+:Known Issues:
+
+* See known issues section in the documentation.
+
 
 Release 1.6.1
 --------------

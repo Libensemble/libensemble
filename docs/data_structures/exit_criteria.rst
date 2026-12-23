@@ -7,8 +7,9 @@ The following criteria (or termination tests) can be used to configure when to s
 For ``Ensemble``, pass them directly to ``Ensemble.run()``, for example
 ``ensemble.run(sim_max=100)`` or ``ensemble.run(sim_max=100, wallclock_max=3600)``.
 Criteria apply only to that call and must be supplied again on subsequent calls.
-A call without criteria relies on another termination mechanism, such as generator
-exhaustion or an external stop.
+A call without criteria relies on another termination mechanism, such as explicit
+generator completion or an external stop. An empty ``suggest()`` result alone does
+not necessarily end the run.
 The standalone ``exit_criteria`` constructor parameter and ``Ensemble.exit_criteria``
 property were removed in libEnsemble 2.0.
 
